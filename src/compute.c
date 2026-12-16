@@ -157,10 +157,12 @@ fail:
 }
 
 /* Citron's matrix kernels are written for the RDNA3 fragment layout (RDNA4
- * lays fragments out differently, #5). Product names identify RDNA3 under any
- * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
+ * lays fragments out differently, #5). RDNA 3.5 (gfx115x) keeps the layout.
+ * Product names identify RDNA3 and 3.5 under any driver; RADV also names the
+ * chip (NAVI3x, or GFX11xx for integrated GPUs). */
 static int rdna3(const VkPhysicalDeviceProperties *props) {
-    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
+    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11",
+                                        "8060S", "8050S", "8040S", "890M"};
     if (props->vendorID != 0x1002) return 0;
     for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
         if (strstr(props->deviceName, names[i])) return 1;
