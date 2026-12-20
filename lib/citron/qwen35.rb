@@ -1,0 +1,454 @@
+require_relative 'qwen4_prompt_graph'
+require_relative 'qwen4_verifier'
+
+module Citron
+  # Dense Qwen35 trunk. Linear-attention layers use separate QKV/gate and
+  # alpha/beta projections; full-attention layers use the base attention path.
+  class Qwen35 < Qwen4
+    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
+      raise ArgumentError, '--looped is unsupported for qwen35' if looped
+      # The stock Q8_0 file fits Strix Halo's 74 GiB device-local heap even at
+      # 256K context with batch 768, and its wider prompt tails cover medium
+      # prompts faster than batch 32. Requantized files keep batch 32 for short
+      # prompts so they can fit the RX 7900 XTX at larger contexts.
+      if model && model.metadata['general.file_type'] == 7 && tokens >= 64
+        return verifier ? 512 : 768
+      end
+      return 32 if tokens < 4096
+      verifier ? 512 : 768
+    end
+
+    private
+
+    def meta(key) = @model.metadata.fetch("qwen35.#{key}")
+
+    def alloc(words, rows: @batch)
+      if @batch >= 32
+        offset = @next_temporary
+        @temporary[offset] = words * rows
+        @next_temporary += words * rows
+        raise RangeError, 'temporary layout exceeds uint32' if @next_temporary >= 2**32
+      else
+        offset = reserve(words * rows)
+      end
+      @strides[offset] = words
+      offset
+    end
+
+    def attention_workspace(stride, slots)
+      return alloc(stride, rows: slots) if @batch >= 32
+      super
+    end
+
+    def streams = 1
+    def input_width = @emb
+
+    def extra_inputs
+      inputs = []
+      inputs << [@rope_input,ROPE_WORDS] if @rope_input
+      inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
+      inputs << [@reasoning_input,1] if @reasoning_input
+      inputs
+    end
+
+    def relocate_extra_inputs(resolve)
+      @rope_input = resolve.call(@rope_input) if @rope_input
+      @penalty_input = resolve.call(@penalty_input) if @penalty_input
+      @reasoning_input = resolve.call(@reasoning_input) if @reasoning_input
+    end
+
+    def prepare_prompt_workspace
+      stride = 4 * meta('ssm.time_step_rank')
+      @delta_coefficients ||= @shared_scratch ? scratch_prefix(:coefficients,@batch*stride) : reserve(@batch*stride)
+      @strides[@delta_coefficients] = stride
+    end
+
+    def attention_selection(_x)
+      @sparse = false
+      [0, @position, @capacity]
+    end
+
+    def write_attention_cache(vec, blocks, _dim)
+      cache = reserve(@capacity * blocks * 9)
+      @kv_layout << [cache, blocks*9, 1]
+      record(0, blocks, 6, vec, cache, @position, blocks)
+      cache
+    end
+
+    def full_attention?(layer)
+      ((layer + 1) % meta('full_attention_interval')).zero?
+    end
+
+    def head_input(x) = norm(x, 'output_norm', @emb)
+
+    def build_layer(x, layer)
+      @layer = layer
+      start = @dispatches.size
+      mixed = norm(x, 'attn_norm', @emb)
+      branch = full_attention?(layer) ? attention(mixed) : recurrent(mixed)
+      x = elementwise(4, branch, x, @emb)
+      normalized = norm(x, 'post_attention_norm', @emb)
+      hidden = fused_projection(normalized, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
+      ffn = matrix('ffn_down', hidden)
+      output = elementwise(4, ffn, x, @emb)
+      if @prompt_cache_layer == layer
+        prefix = @dispatches.drop(start)
+        cache = prefix.rindex { |kernel,_,args| kernel==0 && args.first==6 }
+        if cache
+          @cache_only_prompt = @dispatches.take(start) + prefix.take(cache+1).reject do |kernel,_,args|
+            (kernel>=KERNELS.size && @unused_prompt_queries.include?(args[2])) ||
+              (kernel==0 && args.first==5 && @unused_prompt_queries.include?(args[1]))
+          end
+        end
+      end
+      @checkpoints[layer] = output if @keep_checkpoints
+      output
+    end
+
+    def prompt_operations
+      return @cache_only_prompt if @cache_only_prompt && !@saving_prefix
+      return short_operations if @batch<=8 && !@split_ffn
+      super
+    end
+
+    def recurrent(x)
+      width, kh, vh = %w[state_size group_count time_step_rank].map { |k| meta("ssm.#{k}") }
+      channels = width * (2*kh+vh)
+      z = width * vh
+      qkvz = alloc(channels + z)
+      fused_projection(x, weight('attn_qkv.weight'), dest: qkvz, out_offset: 0, stride: channels+z)
+      fused_projection(x, weight('attn_gate.weight'), dest: qkvz, out_offset: channels, stride: channels+z)
+      alpha = matrix('ssm_alpha', x)
+      beta = matrix('ssm_beta', x)
+      conv = alloc(channels)
+      filter, history = weight('ssm_conv1d.weight').first, state(channels*3)
+      record(0, (channels+63)/64, 1, qkvz, filter, history, conv, channels)
+      conv_op = @dispatches.last
+      core = alloc(width*vh)
+      dt_bias, ssm_a = weight('ssm_dt.bias').first, weight('ssm_a').first
+      delta_state = recurrent_state(width*width*vh)
+      record(0, width*vh, 2, conv, alpha, beta, dt_bias, ssm_a, delta_state, core, 0, 0, width, kh, @eps)
+      delta_op = @dispatches.last
+      if width == 128
+        eps = @eps
+        inputs, coefficients = recurrent_inputs(SELECT_ROWS*channels), recurrent_inputs(SELECT_ROWS*4*vh)
+        recurrent_commit(inputs, coefficients, delta_state, kh, vh) if inputs
+        row_unit(conv_op, delta_op) do |stride, rows|
+          if rows == 1
+            [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar'), delta_op[1]/16, delta_op[2]]]
+          else
+            conv_saved = prefix_state(history)
+            input = [qkvz,filter,history,inputs,conv_saved,rows,alpha,beta,dt_bias,ssm_a,coefficients,
+                     kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
+            update = [inputs,coefficients,delta_state,core,kh,vh,rows]
+            [[prompt_kernel('qwen35_delta_input'),kh+vh*width/256,input,1],
+             [prompt_kernel('qwen35_verify_delta'),width*vh/16,update,1]]
+          end
+        end
+      end
+      gate = view(qkvz, channels)
+      normalized = norm(core, 'ssm_norm', width, vh)
+      gated = elementwise(3, gate, normalized, width*vh)
+      matrix('ssm_out', gated)
+    end
+  end
+
+  # Plain token embedding gather. The model is single-shard and has no PLE rows.
+  class Qwen35Embedding
+    attr_reader :width, :vocab
+
+    def initialize(model)
+      @embedding = model.tensors.fetch('token_embd.weight')
+      @width, @vocab = @embedding.dims
+      @main = Weights::MappedRows.new(model.path,@embedding)
+    rescue StandardError
+      @main&.close
+      raise
+    end
+
+    def checkpoint = nil
+    def restore(_history) = nil
+    def advance_history(_id) = nil
+
+    def next_token(id) = tokens([id])
+
+    def tokens(ids)
+      @main.gather(ids,1)
+    end
+
+    def write_inputs(active,ids,images=nil)
+      plain = images ? Images.plain(ids) : ids
+      graph,_,arena = active.first
+      prefetch = ids.size <= 8
+      @main.gather_packed(plain.pack('L*'),1,prefetch:prefetch) { |bytes| arena.pointer(graph.input*4,bytes) }
+      if images
+        ids.each_with_index do |id,j|
+          next unless id.negative?
+          row = images.row(id)
+          arena[(graph.input+j*@width)*4,row.bytesize] = row
+        end
+      end
+    end
+
+    def self.write_rope(active,words,head: true)
+      active.each do |g,_,arena|
+        next unless g.rope_input
+        next if !head && g==active.last.first
+        arena[g.rope_input*4,words.bytesize] = words
+      end
+    end
+
+    def close
+      @main.close
+    end
+  end
+
+  class Qwen35PromptGraph < Qwen35
+    include PromptGraph
+  end
+
+  class Qwen35CompletionGraph < Qwen35PromptGraph
+    private
+
+    def build_prompt_schedule
+      super
+      build_tail_schedules { super }
+    end
+  end
+
+  # Verification graph for Qwen35. State operands and commit modes match Qwen4;
+  # dense FFN weights have no expert slices.
+  class Qwen35VerifierGraph < Qwen35PromptGraph
+    WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
+    SAVE = 5
+    RESTORE = 6
+    COMMIT_MODES = {1=>7, 2=>8, 3=>9, 4=>10, 5=>11, 6=>12, 7=>13, 8=>24}.freeze
+    PROMPT_FEATURES = 15
+    TAIL_WIDTH = 32
+    STATE_OPERANDS = {1=>3,28=>5,29=>2}.freeze
+    attr_reader :raw_logits, :vocab_size, :tap
+
+    def initialize(*args, taps: [], device_features: false, **kwargs)
+      @prefix_states = {}
+      @recurrent_commits = []
+      @device_features = device_features
+      @tap_layers = taps
+      super(*args, **kwargs)
+      @copies = @zero.map { |src,words| [src,reserve(words),words] }
+    end
+
+    def active_weight_bytes(gguf: false)
+      @weights.values.sum do |_,t,expand|
+        rows = t.dims.drop(1).reduce(1,:*)
+        rows * (gguf ? Weights.row_size(t) : weight_row_bytes(t, expand))
+      end
+    end
+
+    def head_weight
+      @weights.fetch('output.weight').first
+    end
+
+    def verification_times(ctx, width)
+      prompt_times(ctx,*@verify.fetch(width))
+    end
+
+    private
+
+    def mix(x, prefix, **kwargs)
+      result = super
+      if prefix == 'hc_attn' && @tap_layers.include?(@layer)
+        raise 'multiple feature taps in one group' if @tap
+        @tap = result.first
+      end
+      result
+    end
+
+    def state(words, rows: true)
+      live = super(words)
+      return live unless rows
+      saved = reserve(9*words)
+      @prefix_states[live] = saved
+      @strides[saved] = words
+      live
+    end
+
+    def recurrent_state(words) = state(words, rows: false)
+    def recurrent_inputs(words) = reserve(words)
+    def recurrent_commit(inputs, coefficients, state, kh, vh)
+      @recurrent_commits << [inputs, coefficients, state, kh, vh]
+    end
+
+    def prompt_op(kernel, groups, args, first, count)
+      if @saving_prefix && kernel.zero? && (operand = STATE_OPERANDS[args.first])
+        args = args.dup
+        args[13] = @prefix_states.fetch(args[operand])
+        args[14] = @batch
+      end
+      super
+    end
+
+    def prefix_state(state) = @prefix_states.fetch(state)
+
+    def token_fields(op)
+      @saving_prefix && STATE_OPERANDS.key?(op) ? super+[13] : super
+    end
+
+    def compact_tap? = @shared_scratch && @device_features && @batch > 2048 && @tap
+    def pinned_temporaries = compact_tap? ? super : super + [@tap].compact
+
+    def pack_temporaries(spans, base, others = [])
+      spans.fetch(@tap)[1] = @dispatches.size if compact_tap?
+      super
+    end
+
+    def relocate_extra_inputs(resolve)
+      super
+      if @tap
+        @tap = resolve.call(@tap)
+        if compact_tap?
+          @tap_source = @tap
+          @tap = reserve(@emb*2048)
+        end
+      end
+    end
+
+    def relocate_extra_schedules(resolve)
+      super
+      @verify.each_value do |schedule|
+        schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
+        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+      end
+    end
+
+    def extra_transfer_ranges
+      ranges = []
+      ranges << [@tap,@emb*@batch] if @tap && !@device_features
+      ranges << [@raw_logits,@vocab_size] if @raw_logits
+      ranges
+    end
+
+    def record_aux_outputs(ctx, width)
+      if @tap_source
+        rows = [width,2048].min
+        Compute.link(ctx,ctx,@tap*4,(@tap_source+(width-rows)*@emb)*4,rows*@emb*4)
+      end
+      return unless @tap && !@device_features
+      return if width == @batch && width > TAIL_WIDTH
+      Compute.output(ctx,@tap*4,width*@emb*4)
+    end
+
+    def select_output(greedy)
+      @raw_logits, @vocab_size = @output, @output_size
+      super
+    end
+
+    def build_prompt_schedule
+      max_batch = @batch
+      raise 'verifier needs storage for at least eight rows' if max_batch < 8
+      super
+      main = [@prompt_base,@prompt_params,@prompt_dispatches]
+      @verify = {}
+      @saving_prefix = true
+      @param_prefixes = {}
+      WIDTH_MODES.keys.reverse_each do |width|
+        next if width == 1
+        @batch = width
+        @expert_order = nil
+        if width == max_batch && @zero.empty?
+          @verify[width] = main
+        else
+          super
+          mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
+          @verify[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
+        end
+      end
+      @param_prefixes = nil
+      @commit_kernel = prompt_kernel('qwen35_delta_commit') unless @recurrent_commits.empty?
+      @saving_prefix = false
+      @batch = max_batch
+      @prompt_base,@prompt_params,@prompt_dispatches = main
+      build_tail_schedules { super }
+    end
+
+    def upload_extra_parameters(arena)
+      super
+      @verify.each_value { |base,data,_| arena[base*4,data.bytesize] = data }
+    end
+
+    def record_extra_schedules(ctx, previous, readback)
+      super
+      @verify.each do |width,(_,_,dispatches)|
+        mode = WIDTH_MODES.fetch(width)
+        if (replay = ENV['CITRON_REPLAY'])
+          names = replay.split(',')
+          kernels = @prompt_kernels.invert
+          dispatches = dispatches.flat_map do |d|
+            name = kernels[d[0]]&.first.to_s
+            if name.start_with?('decode_qwen4_prompt')
+              word = d[1].unpack1('L')*16
+              b,ps, = @verify.values.find { |b,ps,_| word >= b && word < b+ps.bytesize/4 }
+              name = "op#{ps.byteslice((word-b)*4,4).unpack1('L')}" if b
+            end
+            names.any? { |n| name == n || (n.end_with?('*') && name.start_with?(n.chomp('*'))) } ? [d,d] : [d]
+          end
+        end
+        Compute.check(Compute.begin_extra(ctx, mode-2))
+        record_prompt_rows(ctx,previous,width,dispatches)
+        record_aux_outputs(ctx,width)
+        Compute.output(ctx,@output*4,width*@output_size*4) if readback
+        Compute.check(Compute.finish(ctx))
+      end
+      if @batch > TAIL_WIDTH && !@device_features
+        Compute.check(Compute.begin_extra(ctx,PROMPT_FEATURES-2))
+        Compute.output(ctx,@tap*4,@batch*@emb*4) if @tap
+        Compute.check(Compute.finish(ctx))
+      end
+      [[SAVE,nil],[RESTORE,nil],*COMMIT_MODES.map(&:reverse)].each do |mode,rows|
+        Compute.check(Compute.begin_extra(ctx,mode-2))
+        regions = @copies.filter_map do |live,saved,words|
+          if mode == SAVE
+            [live,saved,words]
+          elsif mode == RESTORE
+            [saved,live,words]
+          elsif (snapshots = @prefix_states[live])
+            [snapshots+rows*words,live,words]
+          end
+        end
+        Compute.local_copies(ctx,regions.flatten.map { |v| v*4 }.pack('Q*'),regions.size) unless regions.empty?
+        if rows
+          @recurrent_commits.each_with_index do |(inputs,coefficients,state,kh,vh),i|
+            params = [inputs,coefficients,state,kh,vh,rows].fill(0,6...16).pack('L16')
+            record_grid(ctx,@commit_kernel,params,128*vh/16,1,i+1 < @recurrent_commits.size)
+          end
+        end
+        Compute.output(ctx,@raw_logits*4,@vocab_size*4) if @raw_logits && mode == SAVE
+        Compute.check(Compute.finish(ctx))
+      end
+    end
+  end
+
+  class Qwen35Verifier < Qwen4Verifier
+  end
+
+  module ModelSupport
+    def self.architecture(model) = model.metadata.fetch('general.architecture')
+    def self.qwen35?(model) = model && architecture(model) == 'qwen35'
+    def self.meta(model, key) = model.metadata.fetch("#{architecture(model)}.#{key}")
+    def self.context_length(model) = meta(model,'context_length')
+    def self.layers(model) = meta(model,'block_count') - meta(model,'nextn_predict_layers')
+    def self.model_class(model) = qwen35?(model) ? Qwen35 : Qwen4
+    def self.prompt_graph_class(model) = qwen35?(model) ? Qwen35PromptGraph : Qwen4PromptGraph
+    def self.completion_graph_class(model) = qwen35?(model) ? Qwen35CompletionGraph : Qwen4CompletionGraph
+    def self.verifier_graph_class(model) = qwen35?(model) ? Qwen35VerifierGraph : Qwen4VerifierGraph
+    def self.embedding_class(model) = qwen35?(model) ? Qwen35Embedding : Qwen4Embedding
+    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
+      model_class(model).prefill_batch(tokens, verifier: verifier, model: model, capacity: capacity, looped: looped)
+    end
+    def self.validate_model(model, capacity)
+      arch = architecture(model)
+      raise ArgumentError, 'expected a qwen4exp or qwen35 checkpoint' unless %w[qwen4exp qwen35].include?(arch)
+      maximum = context_length(model)
+      raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
+    end
+  end
+end

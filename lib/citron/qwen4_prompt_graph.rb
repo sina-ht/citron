@@ -3,92 +3,102 @@ require_relative 'qwen4'
 module Citron
   # Long-prompt groups share working memory among consecutive layers. A
   # speculative group also exposes one layer's features to the draft model.
-  class Qwen4PromptGraph < Qwen4
+  module PromptGraph
     LOOP_MIXERS = [15,19,23,27].freeze
 
-    # RADV exposes a 32-bit storage buffer range. Larger context allocations
-    # may require fewer layers in an arena, even with compact weights.
-    def self.groups(model, layers, capacity, batch, taps: nil, looped: nil, **options)
-      if looped && (layers.to_a != (0...40).to_a ||
-          model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.hyper_connection.count','qwen4exp.expert_count') != [2048,4,256])
-        raise ArgumentError, '--looped requires the 40-layer, four-stream Qwen4-35B-A3B'
-      end
-      options[:taps] = taps if taps
-      options[:adapter] = looped if looped
-      sections = looped ? [[0...12,1],[12...28,3],[28...40,1]] : [[layers,1]]
-      groups = []
-      sections.each do |section,visits|
-        slices = []
-        section.each do |layer|
-          if slices.empty? || slices.last.size == 8 || (looped && LOOP_MIXERS.include?(layer)) ||
-             (taps&.include?(layer) && slices.last.any? { |i| taps.include?(i) })
-            slices << []
+    module ClassMethods
+      # RADV exposes a 32-bit storage buffer range. Larger context allocations
+      # may require fewer layers in an arena, even with compact weights.
+      def groups(model, layers, capacity, batch, taps: nil, looped: nil, **options)
+        if looped
+          raise ArgumentError, '--looped is unsupported for qwen35' if model.metadata['general.architecture'] == 'qwen35'
+          if layers.to_a != (0...40).to_a ||
+             model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.hyper_connection.count','qwen4exp.expert_count') != [2048,4,256]
+            raise ArgumentError, '--looped requires the 40-layer, four-stream Qwen4-35B-A3B'
           end
-          slices.last << layer
         end
-        anchor = groups.last
-        slices = slices.flat_map { |slice| build_slice(model,slice,capacity,batch,options,visits) }
-        slices.transpose.each_with_index do |pass,i|
-          if i.positive?
-            # The entry uses the prelude output. All four mixers read the previous pass's exit.
-            pass.each { |g| g.reference = groups.last }
-            pass.first.reference = anchor
+        options[:taps] = taps if taps
+        options[:adapter] = looped if looped
+        sections = looped ? [[0...12,1],[12...28,3],[28...40,1]] : [[layers,1]]
+        groups = []
+        sections.each do |section,visits|
+          slices = []
+          section.each do |layer|
+            if slices.empty? || slices.last.size == 8 || (looped && LOOP_MIXERS.include?(layer)) ||
+               (taps&.include?(layer) && slices.last.any? { |i| taps.include?(i) })
+              slices << []
+            end
+            slices.last << layer
           end
-          groups.concat(pass)
+          anchor = groups.last
+          slices = slices.flat_map { |slice| build_slice(model,slice,capacity,batch,options,visits) }
+          slices.transpose.each_with_index do |pass,i|
+            if i.positive?
+              pass.each { |g| g.reference = groups.last }
+              pass.first.reference = anchor
+            end
+            groups.concat(pass)
+          end
         end
+        bytes = groups.map(&:scratch_bytes).compact.max
+        groups.each { |g| g.workspace_bytes = bytes } if bytes
+        groups
       end
-      bytes = groups.map(&:scratch_bytes).compact.max
-      groups.each { |g| g.workspace_bytes = bytes } if bytes
-      groups
+
+      def build_slice(model,slice,capacity,batch,options,visits)
+        copies = []
+        split = (slice.size+1)/2
+        begin
+          visits.times do |pass|
+            args = options
+            if pass.positive?
+              args = options.merge(pass:pass,owner:copies.first,start:copies.last.arena_bytes/4)
+              args[:taps] = [] if options[:taps]
+            end
+            graph = new(model,slice,capacity,batch:batch,checkpoints:false,**args)
+            break if graph.arena_bytes > 0xffff_ffff
+            if graph.ple_input && graph.ple_input >> 30 == 1
+              layers = model.metadata['qwen4exp.ple.layers']
+              i = layers && slice.index { |layer| layers.include?(layer) }
+              if i && i.positive?
+                split = i
+                break
+              end
+            end
+            copies << graph
+          end
+          if copies.size == visits
+            copies.first.storage_bytes = copies.last.arena_bytes if visits > 1
+            return [copies]
+          end
+        rescue RangeError => e
+          raise unless e.message == 'temporary layout exceeds uint32' && slice.size > 1
+        end
+        raise RangeError, 'one layer exceeds the arena limit' if slice.size == 1
+        [slice.take(split),slice.drop(split)].flat_map { |half| build_slice(model,half,capacity,batch,options,visits) }
+      end
+
+      # Record a full-size matrix schedule for the aligned part of a known
+      # remainder. The final short schedule consumes real tokens only.
+      def tail_modes(batch, tokens=nil)
+        # A cached graph outlives its first prompt. Keep progressive tiles for
+        # the two cached widths so later remainders do not fall back to width 1.
+        return [[128,20],[64,25],[32,14],[16,27],[8,21],[2,26]] if batch == 768
+        return [[16,20],[8,25],[4,26],[2,27]] if batch == 32
+        bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
+        short = tokens ? tokens%batch%32 : 0
+        modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+        return modes unless batch == 4096 && tokens
+        (modes + [[batch-128,25],[1024,26],[256,27]]).uniq(&:first).sort_by { |width,_| -width }
+      end
     end
 
-    def self.build_slice(model,slice,capacity,batch,options,visits)
-      copies = []
-      split = (slice.size+1)/2
-      begin
-        visits.times do |pass|
-          # Later visits share weights and reserve their state after the previous visit.
-          args = options
-          if pass.positive?
-            args = options.merge(pass:pass,owner:copies.first,start:copies.last.arena_bytes/4)
-            args[:taps] = [] if options[:taps]
-          end
-          graph = new(model,slice,capacity,batch:batch,checkpoints:false,**args)
-          break if graph.arena_bytes > 0xffff_ffff
-          if graph.ple_input && graph.ple_input >> 30 == 1
-            i = slice.index { |layer| model.metadata.fetch('qwen4exp.ple.layers').include?(layer) }
-            if i && i.positive?
-              split = i
-              break
-            end
-          end
-          copies << graph
-        end
-        if copies.size == visits
-          copies.first.storage_bytes = copies.last.arena_bytes if visits > 1
-          return [copies]
-        end
-      rescue RangeError => e
-        raise unless e.message == 'temporary layout exceeds uint32' && slice.size > 1
-      end
-      raise RangeError, 'one layer exceeds the arena limit' if slice.size == 1
-      [slice.take(split),slice.drop(split)].flat_map { |half| build_slice(model,half,capacity,batch,options,visits) }
+    def self.included(base)
+      base.extend(ClassMethods)
     end
 
     attr_writer :reference
     attr_reader :scratch_bytes, :tail_modes
-
-    # Record a full-size matrix schedule for the aligned part of a known
-    # remainder. The final short schedule consumes real tokens only.
-    def self.tail_modes(batch, tokens=nil)
-      bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
-      short = tokens ? tokens%batch%32 : 0
-      modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
-      return modes unless batch == 4096 && tokens
-      # A cached graph outlives its first prompt. Keep the largest aligned
-      # remainder and progressively smaller tiles to avoid repeated 32-row runs.
-      (modes + [[batch-128,25],[1024,26],[256,27]]).uniq(&:first).sort_by { |width,_| -width }
-    end
 
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)
       @tail_modes = self.class.tail_modes(batch,prompt_tokens)
@@ -129,7 +139,7 @@ module Citron
     def record_input_transform(ctx,width)
       return unless @bridge
       Compute.link(ctx,@reference.ctx,@ref_row*4,@reference.output*4,width*8192*4)
-      # Normalize four streams, project 8192 (or 16384) → 128 → 8192,
+      # Normalize four streams, project 8192 (or 16384) -> 128 -> 8192,
       # then apply the per-stream RMS match and learned residual gates.
       [4,8,512,4].each_with_index do |groups,phase|
         args = [phase,*@bridge_args].pack('L*').ljust(64, "\0")
@@ -256,6 +266,10 @@ module Citron
       pins << @input if @bridge
       pins
     end
+  end
+
+  class Qwen4PromptGraph < Qwen4
+    include PromptGraph
   end
 
   class Qwen4CompletionGraph < Qwen4PromptGraph

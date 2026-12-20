@@ -98,7 +98,8 @@ module Citron
 
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      tokens = ModelSupport.qwen35?(@model) ? prompt_tokens : @capacity
+      batch = ModelSupport.prefill_batch(tokens, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration

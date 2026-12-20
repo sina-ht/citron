@@ -1,0 +1,68 @@
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// Qwen35 DeltaNet input for 2 to 8 verification rows: the causal convolution
+// (op 1) with per-row history snapshots and the recurrent coefficients (op 33),
+// in one dispatch. Coefficients use the scalar delta kernel's 32-lane grouping
+// and arithmetic so verification rows match scalar decode.
+// Workgroups 0..kh-1 hold the query/key channels of one key head and compute
+// the coefficients of the value heads that use it; the remaining workgroups
+// convolve 256 value channels each.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint qkvz,filter_weights,history,conv,saved,rows,alpha,beta,dt_bias,ssm_a,coefficients,kh,vh,eps,qkvz_stride,saved_stride;
+} p;
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+float sigmoid(float x) { return 1.0/(1.0+exp(-x)); }
+float silu(float x) { return x*sigmoid(x); }
+vec4 read_qk(uint i) { return vec4(readf(i),readf(i+32),readf(i+64),readf(i+96)); }
+float inverse_norm(vec4 x) {
+    precise vec2 pair=fma(x.zw,x.zw,x.xy*x.xy);
+    float s=pair.x+pair.y;
+    [[unroll]] for(uint step=16;step>0;step>>=1) s+=subgroupShuffleXor(s,step);
+    return inversesqrt(s+uintBitsToFloat(p.eps));
+}
+void main() {
+    uint g=gl_WorkGroupID.x, t=gl_LocalInvocationID.x;
+    uint channels=128*(2*p.kh+p.vh);
+    // Query/key head g: channels g*128.. (query) and kh*128+g*128.. (key).
+    uint idx=g<p.kh ? (t<128 ? g*128+t : p.kh*128+g*128+t-128) : 256*p.kh+(g-p.kh)*256+t;
+    uint hist=p.history+idx*3, filter_at=p.filter_weights+idx*4;
+    float f0=readf(filter_at),f1=readf(filter_at+1),f2=readf(filter_at+2),f3=readf(filter_at+3);
+    float h0=readf(hist),h1=readf(hist+1),h2=readf(hist+2);
+    // Keep the pre-batch history at slot 0 and each row's history at slot r+1.
+    w[p.saved+3*idx]=floatBitsToUint(h0); w[p.saved+3*idx+1]=floatBitsToUint(h1); w[p.saved+3*idx+2]=floatBitsToUint(h2);
+    for(uint r=0;r<p.rows;r++) {
+        float x=readf(p.qkvz+r*p.qkvz_stride+idx);
+        float val=x*f3;
+        val+=h0*f0; val+=h1*f1; val+=h2*f2;
+        h0=h1; h1=h2; h2=x;
+        uint s=p.saved+(r+1)*p.saved_stride+3*idx;
+        w[s]=floatBitsToUint(h0); w[s+1]=floatBitsToUint(h1); w[s+2]=floatBitsToUint(h2);
+        float y=silu(val);
+        w[p.conv+r*channels+idx]=floatBitsToUint(y);
+    }
+    w[hist]=floatBitsToUint(h0); w[hist+1]=floatBitsToUint(h1); w[hist+2]=floatBitsToUint(h2);
+    if(g>=p.kh) return;
+    memoryBarrierBuffer();
+    barrier();
+    uint r=t/32, lane=t%32;
+    if(r>=p.rows) return;
+    uint q=p.conv+r*channels+g*128, k=q+p.kh*128;
+    vec4 query=read_qk(q+lane), key=read_qk(k+lane);
+    float qscale=inverse_norm(query)*inversesqrt(128.0);
+    float kscale=inverse_norm(key);
+    const float LOG2E=1.4426950408889634, LN2=0.6931471805599453;
+    for(uint h=g;h<p.vh;h+=p.kh) if(lane==0) {
+        uint row=r*p.vh+h, dst=p.coefficients+4*row;
+        float a=readf(p.alpha+r*p.vh+h)+readf(p.dt_bias+h);
+        float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
+        float decay=exp2((readf(p.ssm_a+h)*LOG2E)*softplus);
+        float beta=1.0/(1.0+exp(-readf(p.beta+r*p.vh+h)));
+        w[dst]=floatBitsToUint(qscale);
+        w[dst+1]=floatBitsToUint(kscale);
+        w[dst+2]=floatBitsToUint(decay);
+        w[dst+3]=floatBitsToUint(beta);
+    }
+}

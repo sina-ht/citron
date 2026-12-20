@@ -1,0 +1,47 @@
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// Qwen35 verification rows for DeltaNet. Verification leaves the live state
+// unchanged and computes each row from the state advanced by the preceding
+// speculative rows. The contraction uses the scalar delta kernel's 32-lane
+// grouping, four adjacent value channels and four key positions per lane, so
+// verification rows match scalar decode arithmetic.
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint inputs,coefficients,state,result,kh,vh,rows; } p;
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+vec4 read_columns(uint i) { return vec4(readf(i),readf(i+128),readf(i+256),readf(i+384)); }
+vec4 read_qk(uint i) { return vec4(readf(i),readf(i+32),readf(i+64),readf(i+96)); }
+vec4 reduce32(vec4 v) {
+    [[unroll]] for(uint step=16;step>0;step>>=1) v+=subgroupShuffleXor(v,step);
+    return v;
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex%32;
+    uint team=gl_LocalInvocationIndex/32;
+    uint row_channel=gl_WorkGroupID.x*16+team*4, head=row_channel/128;
+    uint state=p.state+row_channel*128+lane;
+    vec4 s0=read_columns(state),s1=read_columns(state+32),s2=read_columns(state+64),s3=read_columns(state+96);
+    for(uint r=0;r<p.rows;r++) {
+        uint base=p.inputs+r*128*(2*p.kh+p.vh), q=base+(head%p.kh)*128+lane, k=q+128*p.kh;
+        vec4 query=read_qk(q), key=read_qk(k);
+        uint vi=base+2*128*p.kh+row_channel;
+        vec4 v=vec4(readf(vi),readf(vi+1),readf(vi+2),readf(vi+3));
+        uint c=p.coefficients+4*(r*p.vh+head);
+        float qs=readf(c), ks=readf(c+1), decay=readf(c+2), beta=readf(c+3);
+
+        precise vec4 d0=s0*decay,d1=s1*decay,d2=s2*decay,d3=s3*decay;
+        precise vec4 left=fma(d2*key.z,vec4(ks),d0*key.x*ks);
+        precise vec4 right=fma(d3*key.w,vec4(ks),d1*key.y*ks);
+        vec4 err=(v-reduce32(left+right))*beta;
+        s0=fma(err*key.x,vec4(ks),d0); s1=fma(err*key.y,vec4(ks),d1);
+        s2=fma(err*key.z,vec4(ks),d2); s3=fma(err*key.w,vec4(ks),d3);
+        precise vec4 qleft=fma(s2*query.z,vec4(qs),s0*query.x*qs);
+        precise vec4 qright=fma(s3*query.w,vec4(qs),s1*query.y*qs);
+        vec4 outval=reduce32(qleft+qright);
+        if(lane==0) {
+            uint dest=p.result+r*128*p.vh+row_channel;
+            for(uint i=0;i<4;i++) w[dest+i]=floatBitsToUint(outval[i]);
+        }
+    }
+}

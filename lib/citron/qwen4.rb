@@ -599,6 +599,13 @@ module Citron
       width.between?(128, 768) && (width % 128).zero?
     end
 
+    def weight_rows(offset)
+      @weights.each_value do |o,t,_|
+        return t.dims.drop(1).reduce(1,:*) if o == offset
+      end
+      nil
+    end
+
     def schedule_projection(kernel, groups, args)
       if @short_kernels.key?(kernel)
         grid = groups.is_a?(Array) ? groups : [groups,@batch]
@@ -635,9 +642,10 @@ module Citron
           @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
           return
         end
+        rows = weight_rows(args[4]) || args[9]
         if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
-           second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
-          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
+           second.zero? && rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
+          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),rows/128,@batch/128]
           return
         end
         if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&

@@ -306,14 +306,14 @@ module Citron
       [@variants[[first,second]] ||= KERNELS.size + @variants.size, rows/4]
     end
 
-    def fused_projection(x, first, second: nil, residual: 0, extra: [])
+    def fused_projection(x, first, second: nil, residual: 0, extra: [], dest: nil, out_offset: 0, stride: nil)
       offset, t = first
       cols, rows = t.dims
       raise 'unsupported projection dimensions' unless cols % 256 == 0 && rows % 4 == 0 && rows/4 <= 65535
       qx = @quantized[x] ||= begin
-        dest = alloc(10 * cols / 32)
-        record(2, cols / 32, x, 0, 0, 0, 0, dest, 0)
-        dest
+        packed = alloc(10 * cols / 32)
+        record(2, cols / 32, x, 0, 0, 0, 0, packed, 0)
+        packed
       end
       other = 0
       formats = [projection_format(t), 0]
@@ -323,9 +323,11 @@ module Citron
         formats[1] = projection_format(u)
       end
       kernel, groups = projection_layout(cols, rows, *formats)
-      y = alloc(rows)
-      record(kernel, groups, x, qx, y, cols, offset, other, residual, 0, @table_offset, rows, *extra)
-      y
+      y = dest || alloc(rows)
+      outvec = y + out_offset
+      stride_rows = stride || rows
+      record(kernel, groups, x, qx, outvec, cols, offset, other, residual, 0, @table_offset, stride_rows, *extra)
+      dest || y
     end
 
     def matrix(name, x)

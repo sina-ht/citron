@@ -232,22 +232,42 @@ module Citron
     attr_reader :position, :device
 
     def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
-      raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
+      architecture = model.metadata.fetch('general.architecture')
+      if architecture == 'qwen35'
+        require_relative 'qwen35' unless defined?(Citron::Qwen35Verifier)
+        context_length = model.metadata.fetch('qwen35.context_length')
+        layers = model.metadata.fetch('qwen35.block_count') - model.metadata.fetch('qwen35.nextn_predict_layers')
+        completion_class = Qwen35CompletionGraph
+        verifier_graph_class = Qwen35VerifierGraph
+        model_class = Qwen35
+        verifier_class = Qwen35Verifier
+        embedding_class = Qwen35Embedding
+      elsif architecture == 'qwen4exp'
+        context_length = model.metadata.fetch('qwen4exp.context_length')
+        layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
+        completion_class = Qwen4CompletionGraph
+        verifier_graph_class = Qwen4VerifierGraph
+        model_class = Qwen4
+        verifier_class = Qwen4Verifier
+        embedding_class = Qwen4Embedding
+      else
+        raise ArgumentError, 'unsupported model architecture'
+      end
+      raise ArgumentError, 'invalid context' unless capacity.between?(1, context_length)
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
-      layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
       if ordinary
-        groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
-        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups = completion_class.groups(model,0...layers,capacity,batch,looped:looped,**options)
+        groups << model_class.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       else
-        groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups = verifier_graph_class.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
+        groups << verifier_graph_class.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       end
-      embedding = Qwen4Embedding.new(model)
+      embedding = embedding_class.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime))
+          work.call(verifier_class.new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
