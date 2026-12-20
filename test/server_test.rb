@@ -206,4 +206,165 @@ class ServerTest < Minitest::Test
     request({messages: [{role: 'user', content: 'Hi'}], seed: 7}, pieces: ['x']) { |_, s, _| seeds << s }
     assert_equal 7, seeds.last
   end
+
+  def qwen35_request(data, pieces: ['ok'])
+    @server.instance_variable_set(:@architecture, 'qwen35')
+    @server.instance_variable_set(:@reasoning, 'xhigh')
+    @server.instance_variable_set(:@sampling_options, {})
+    request(data, pieces: pieces) do |sampling, _, _|
+      @sampling = sampling
+    end
+  end
+
+  def test_qwen35_reasoning_effort_precedence_and_rejected_levels
+    messages = [{role: 'user', content: 'Hi'}]
+
+    status, body = qwen35_request({messages: messages, chat_template_kwargs: {enable_thinking: false}})
+    assert_equal 200, status
+    assert_equal 'off', @sampling.reasoning
+    assert_equal [0.7, 0.80, 1.5], [@sampling.temperature, @sampling.top_p, @sampling.presence_penalty]
+    assert_equal 'ok', JSON.parse(body).dig('choices', 0, 'message', 'content')
+
+    status, body = qwen35_request({messages: messages, chat_template_kwargs: {enable_thinking: true}})
+    assert_equal 200, status
+    assert_equal 'xhigh', @sampling.reasoning
+    assert_equal [1.0, 0.95, 0.0], [@sampling.temperature, @sampling.top_p, @sampling.presence_penalty]
+    assert_equal 'ok', JSON.parse(body).dig('choices', 0, 'message', 'reasoning_content')
+
+    status, _ = qwen35_request({messages: messages,
+                                chat_template_kwargs: {enable_thinking: true, reasoning_effort: 'medium'}})
+    assert_equal 200, status
+    assert_equal 'medium', @sampling.reasoning
+
+    status, _ = qwen35_request({messages: messages, chat_template_kwargs: {reasoning_effort: 'low'}})
+    assert_equal 200, status
+    assert_equal 'low', @sampling.reasoning
+
+    status, body = qwen35_request({messages: messages, reasoning_effort: 'none'})
+    assert_equal 200, status
+    assert_equal 'off', @sampling.reasoning
+    assert_equal 'ok', JSON.parse(body).dig('choices', 0, 'message', 'content')
+
+    status, body = qwen35_request({messages: messages, reasoning_effort: 'off'})
+    assert_equal 200, status
+    assert_equal 'off', @sampling.reasoning
+    assert_equal 'ok', JSON.parse(body).dig('choices', 0, 'message', 'content')
+
+    status, _ = qwen35_request({messages: messages, reasoning_effort: 'xhigh'})
+    assert_equal 200, status
+    assert_equal 'xhigh', @sampling.reasoning
+
+    status, _ = qwen35_request({messages: messages, reasoning_effort: 'medium'})
+    assert_equal 200, status
+    assert_equal 'medium', @sampling.reasoning
+
+    %w[high minimal max].each do |effort|
+      status, body = qwen35_request({messages: messages, reasoning_effort: effort})
+      assert_equal 400, status
+      assert_includes JSON.parse(body).dig('error', 'message'), 'supported levels: low, medium, xhigh'
+    end
+
+    # enable_thinking kwarg is parsed before the OAI effort; a false kwarg
+    # keeps thinking off even when the OAI effort names a rendered level.
+    status, body = qwen35_request({messages: messages,
+                                   chat_template_kwargs: {enable_thinking: false},
+                                   reasoning_effort: 'xhigh'})
+    assert_equal 200, status
+    assert_equal 'off', @sampling.reasoning
+    assert_equal 'ok', JSON.parse(body).dig('choices', 0, 'message', 'content')
+
+    status, body = qwen35_request({messages: messages,
+                                   chat_template_kwargs: {enable_thinking: true},
+                                   reasoning_effort: 'none'})
+    assert_equal 200, status
+    assert_equal 'off', @sampling.reasoning
+    assert_equal 'ok', JSON.parse(body).dig('choices', 0, 'message', 'content')
+
+    status, body = qwen35_request({messages: messages,
+                                   chat_template_kwargs: {enable_thinking: true, reasoning_effort: 'high'}})
+    assert_equal 400, status
+    assert_includes JSON.parse(body).dig('error', 'message'), 'supported levels: low, medium, xhigh'
+
+    status, body = qwen35_request({messages: messages,
+                                   chat_template_kwargs: {enable_thinking: false, reasoning_effort: 'high'}})
+    assert_equal 200, status
+    assert_equal 'off', @sampling.reasoning
+    assert_equal 'ok', JSON.parse(body).dig('choices', 0, 'message', 'content')
+
+    status, body = qwen35_request({messages: messages,
+                                   chat_template_kwargs: {enable_thinking: true, reasoning_effort: 'off'}})
+    assert_equal 400, status
+    assert_includes JSON.parse(body).dig('error', 'message'), 'supported levels: low, medium, xhigh'
+
+    status, body = qwen35_request({messages: messages,
+                                   chat_template_kwargs: {enable_thinking: false, reasoning_effort: 'off'}})
+    assert_equal 200, status
+    assert_equal 'off', @sampling.reasoning
+    assert_equal 'ok', JSON.parse(body).dig('choices', 0, 'message', 'content')
+
+    status, body = qwen35_request({messages: messages,
+                                   chat_template_kwargs: {enable_thinking: 'false'}})
+    assert_equal 400, status
+    assert_includes JSON.parse(body).dig('error', 'message'), 'enable_thinking'
+  end
+
+  def test_qwen4_reasoning_effort_caps_and_conflicts
+    @server.instance_variable_set(:@architecture, 'qwen4exp')
+    @server.instance_variable_set(:@reasoning, 'high')
+    @server.instance_variable_set(:@sampling_options, {})
+    messages = [{role: 'user', content: 'Hi'}]
+
+    status, _ = request({messages: messages, reasoning_effort: 'high'}) do |sampling, _, _|
+      assert_equal 'high', sampling.reasoning
+    end
+    assert_equal 200, status
+
+    status, body = request({messages: messages, reasoning_effort: 'medium'})
+    assert_equal 400, status
+    assert_includes JSON.parse(body).dig('error', 'message'), 'supported levels: low, high, xhigh'
+
+    status, _ = request({messages: messages, reasoning_effort: 'off'}) do |sampling, _, _|
+      assert_equal 'off', sampling.reasoning
+    end
+    assert_equal 200, status
+
+    status, _ = request({messages: messages, chat_template_kwargs: {reasoning_effort: 'off'}}) do |sampling, _, _|
+      assert_equal 'off', sampling.reasoning
+    end
+    assert_equal 200, status
+
+    status, body = request({messages: messages,
+                            chat_template_kwargs: {enable_thinking: false, reasoning_effort: 'high'}})
+    assert_equal 400, status
+    assert_includes JSON.parse(body).dig('error', 'message'), 'Conflicting thinking settings'
+
+    status, body = request({messages: messages,
+                            chat_template_kwargs: {enable_thinking: true, reasoning_effort: 'off'}})
+    assert_equal 400, status
+    assert_includes JSON.parse(body).dig('error', 'message'), 'Conflicting thinking settings'
+  end
+
+  def test_properties_report_architecture_reasoning_caps
+    model = Struct.new(:metadata, :path).new({'tokenizer.chat_template' => 'template'}, 'fake.gguf')
+    @server.instance_variable_set(:@model, model)
+    @server.instance_variable_set(:@name, 'test-model')
+    @server.instance_variable_set(:@capacity, 128)
+    @server.instance_variable_set(:@seed, 1)
+    @server.instance_variable_set(:@max_output_tokens, nil)
+    @server.instance_variable_set(:@architecture, 'qwen35')
+    @server.instance_variable_set(:@reasoning, 'xhigh')
+    @server.instance_variable_set(:@defaults, Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35'))
+    props = @server.send(:properties)
+    assert_equal %w[low medium xhigh], props.dig(:chat_template_caps, :reasoning_effort_levels)
+    assert_equal %w[minimal high max], props.dig(:chat_template_caps, :reasoning_effort_rejected)
+    assert_equal 'xhigh', props.dig(:default_generation_settings, :params, :reasoning_effort)
+
+    @server.instance_variable_set(:@architecture, 'qwen4exp')
+    @server.instance_variable_set(:@reasoning, 'high')
+    @server.instance_variable_set(:@defaults, Citron::Sampling.new(reasoning: 'high', architecture: 'qwen4exp'))
+    props = @server.send(:properties)
+    assert_equal %w[low high xhigh], props.dig(:chat_template_caps, :reasoning_effort_levels)
+    assert_equal %w[minimal medium max], props.dig(:chat_template_caps, :reasoning_effort_rejected)
+    assert_equal 'high', props.dig(:default_generation_settings, :params, :reasoning_effort)
+  end
 end

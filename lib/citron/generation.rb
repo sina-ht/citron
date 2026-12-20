@@ -1,4 +1,5 @@
 require_relative 'qwen4_prompt_graph'
+require_relative 'qwen35'
 require_relative 'dflash2'
 
 module Citron
@@ -8,9 +9,10 @@ module Citron
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
-      sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
       model = GGUF.new(path)
+      architecture = ModelSupport.architecture(model)
+      sampling ||= Sampling.for_prompt(text, draft: draft, architecture: architecture, **sampling_options)
       capacity = context_size || 262_144
       validate_model(model, capacity)
       vocab = Vocab.open(path)
@@ -26,9 +28,7 @@ module Citron
     end
 
     def validate_model(model, capacity)
-      raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
-      maximum = model.metadata.fetch('qwen4exp.context_length')
-      raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
+      ModelSupport.validate_model(model, capacity)
     end
 
     def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
@@ -50,8 +50,9 @@ module Citron
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
-      batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
+      batch = prefill_batch || ModelSupport.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
       looped = Weights.loop_adapter(looped) if looped
+      raise ArgumentError, 'DFlash2 drafter is not supported for qwen35' if draft && ModelSupport.qwen35?(model)
       if draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
       else
@@ -83,13 +84,14 @@ module Citron
     end
 
     def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
-      layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      embedding = Qwen4Embedding.new(model)
-      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
+      layers = ModelSupport.layers(model)
+      embedding_class = ModelSupport.embedding_class(model)
+      embedding = embedding_class.new(model)
+      graphs = ModelSupport.completion_graph_class(model).groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
-      graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+      graphs << ModelSupport.model_class(model).new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
       phase = LangFixPhase.new(vocab,ids) if langfix
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
@@ -112,7 +114,7 @@ module Citron
             active[0...-1].each do |g,_,arena|
               arena[g.position*4,positions.bytesize] = positions
             end
-            Qwen4Embedding.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
+            embedding_class.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
             Compute.check(Compute.run_chain(chain,active.size-1,mode))
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
             pos += width
@@ -134,7 +136,7 @@ module Citron
           active.each do |g,_,arena|
             arena[g.position*4,4] = position
           end
-          Qwen4Embedding.write_rope(active,rope.append([id]))
+          embedding_class.write_rope(active,rope.append([id]))
           pos += 1
           graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
           if history && pos >= ids.size

@@ -102,13 +102,16 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
-      @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
+                   mmproj: nil, model_id: nil, reasoning: nil, seed: nil, max_output_tokens: nil, **sampling_options)
+      @seed, @max_output_tokens = seed, max_output_tokens
       @sampling_options = sampling_options
-      @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
+      @architecture = ModelSupport.architecture(@model)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
+      raise ArgumentError, 'DFlash2 drafter is not supported for qwen35' if draft && ModelSupport.qwen35?(@model)
+      @reasoning = reasoning || Sampling.default_effort(@architecture)
+      @defaults = Sampling.new(reasoning: @reasoning, draft: draft, architecture: @architecture, **sampling_options)
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
@@ -116,7 +119,11 @@ module Citron
       # Longest first, the order in which llama.cpp matches them.
       @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
-      @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
+      if mmproj
+        image_token = Vocab.tokens(@vocab, '<|image_pad|>').fetch(0)
+        raise ArgumentError, 'unsupported image token ID' unless image_token == Images::TOKEN
+        @images = Images.new(mmproj,@vocab,ModelSupport.meta(@model,'embedding_length'))
+      end
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@images)
       @slot = Mutex.new
       @created = Time.now.to_i
@@ -176,7 +183,8 @@ module Citron
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
-       chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
+       chat_template_caps: {reasoning_effort_levels: Sampling.caps_efforts(@architecture),
+                            reasoning_effort_rejected: Sampling.rejected_efforts(@architecture)},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
@@ -208,15 +216,58 @@ module Citron
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
       raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
+      kwargs = {}
       if chat
         kwargs = data.fetch('chat_template_kwargs', {})
         raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
+        if kwargs.key?('enable_thinking') && !([true,false].include?(kwargs['enable_thinking']))
+          raise ArgumentError, 'invalid type for "enable_thinking" (expected boolean)'
+        end
+        levels = Sampling.caps_efforts(@architecture)
+        rejected = Sampling.rejected_efforts(@architecture)
         effort = @reasoning
-        effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
-        effort = data['reasoning_effort'] if data['reasoning_effort']
+        if kwargs.key?('enable_thinking')
+          effort = kwargs['enable_thinking'] ? Sampling.default_effort(@architecture) : 'off'
+        end
+        if kwargs.key?('reasoning_effort') && !(kwargs.key?('enable_thinking') && kwargs['enable_thinking'] == false)
+          effort = kwargs['reasoning_effort']
+        end
+        if data['reasoning_effort']
+          value = data['reasoning_effort']
+          raise ArgumentError, 'reasoning_effort must be a string' unless value.is_a?(String)
+          if value == 'none' || value == 'off'
+            kwargs['enable_thinking'] = false
+            if levels.include?(value)
+              kwargs['reasoning_effort'] = value
+            else
+              kwargs.delete('reasoning_effort')
+            end
+            effort = 'off'
+          elsif !value.empty?
+            if rejected.include?(value)
+              raise ArgumentError, "reasoning_effort \"#{value}\" is not supported by the chat template, supported levels: #{levels.join(', ')}"
+            end
+            kwargs['reasoning_effort'] = value
+            effort = kwargs.key?('enable_thinking') && kwargs['enable_thinking'] == false ? 'off' : value
+          end
+        end
+        if kwargs.key?('reasoning_effort') &&
+           !(@architecture == 'qwen35' && kwargs.key?('enable_thinking') && kwargs['enable_thinking'] == false)
+          allowed = Sampling.efforts(@architecture)
+          unless allowed.include?(kwargs['reasoning_effort'])
+            raise ArgumentError, "reasoning_effort \"#{kwargs['reasoning_effort']}\" is not supported by the chat template, supported levels: #{allowed.join(', ')}"
+          end
+        end
+        if @architecture != 'qwen35' && kwargs.key?('enable_thinking')
+          if kwargs['enable_thinking'] == true && kwargs['reasoning_effort'] == 'off'
+            raise ArgumentError, 'Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.'
+          elsif kwargs['enable_thinking'] == false && kwargs.key?('reasoning_effort') && kwargs['reasoning_effort'] != 'off'
+            raise ArgumentError, "Conflicting thinking settings: enable_thinking=false with reasoning_effort=#{kwargs['reasoning_effort']}."
+          end
+        end
       end
-      sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
+      sampling = Sampling.new(reasoning: effort, draft: @draft, architecture: @architecture, **@sampling_options.merge(options))
+      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), architecture: @architecture, template_kwargs: kwargs) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
