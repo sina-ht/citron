@@ -1,0 +1,544 @@
+require 'minitest/autorun'
+require 'tempfile'
+require_relative '../lib/citron/qwen35'
+require_relative '../lib/citron/chat'
+require_relative '../lib/citron/sampling'
+
+class Qwen35Test < Minitest::Test
+  FakeTensor = Struct.new(:name, :type, :dims, :offset)
+  FakeModel = Struct.new(:metadata, :tensors, :path)
+
+  def fake_model
+    meta = {
+      'general.architecture' => 'qwen35',
+      'general.file_type' => 7,
+      'qwen35.context_length' => 262144,
+      'qwen35.block_count' => 65,
+      'qwen35.nextn_predict_layers' => 1,
+      'qwen35.embedding_length' => 5120,
+      'qwen35.feed_forward_length' => 17408,
+      'qwen35.attention.layer_norm_rms_epsilon' => 1e-6,
+      'qwen35.attention.head_count' => 24,
+      'qwen35.attention.head_count_kv' => 4,
+      'qwen35.attention.key_length' => 256,
+      'qwen35.attention.value_length' => 256,
+      'qwen35.rope.dimension_count' => 64,
+      'qwen35.rope.dimension_sections' => [11, 11, 10, 0],
+      'qwen35.rope.freq_base' => 10000000.0,
+      'qwen35.full_attention_interval' => 4,
+      'qwen35.ssm.state_size' => 128,
+      'qwen35.ssm.group_count' => 16,
+      'qwen35.ssm.time_step_rank' => 48,
+      'qwen35.ssm.inner_size' => 6144,
+      'qwen35.ssm.conv_kernel' => 4,
+      'tokenizer.ggml.pre' => 'qwen35'
+    }
+    tensors = {}
+    offset = 0
+    add = lambda do |name, type, dims|
+      tensors[name] = FakeTensor.new(name, type, dims, offset)
+      offset += 1
+    end
+    add_layer = lambda do |layer, full|
+      b = "blk.#{layer}."
+      add.call(b + 'attn_norm.weight', 'F32', [5120])
+      add.call(b + 'post_attention_norm.weight', 'F32', [5120])
+      if full
+        add.call(b + 'attn_q.weight', 'BF16', [5120, 12288])
+        add.call(b + 'attn_k.weight', 'BF16', [5120, 1024])
+        add.call(b + 'attn_v.weight', 'BF16', [5120, 1024])
+        add.call(b + 'attn_output.weight', 'Q8_0', [6144, 5120])
+        add.call(b + 'attn_q_norm.weight', 'F32', [256])
+        add.call(b + 'attn_k_norm.weight', 'F32', [256])
+      else
+        add.call(b + 'attn_qkv.weight', 'Q8_0', [5120, 10240])
+        add.call(b + 'attn_gate.weight', 'Q8_0', [5120, 6144])
+        add.call(b + 'ssm_alpha.weight', 'Q8_0', [5120, 48])
+        add.call(b + 'ssm_beta.weight', 'Q8_0', [5120, 48])
+        add.call(b + 'ssm_conv1d.weight', 'F32', [4, 10240])
+        add.call(b + 'ssm_dt.bias', 'F32', [48])
+        add.call(b + 'ssm_a', 'F32', [48])
+        add.call(b + 'ssm_norm.weight', 'F32', [128])
+        add.call(b + 'ssm_out.weight', 'Q8_0', [6144, 5120])
+      end
+      add.call(b + 'ffn_gate.weight', 'Q8_0', [5120, 17408])
+      add.call(b + 'ffn_up.weight', 'Q8_0', [5120, 17408])
+      add.call(b + 'ffn_down.weight', 'Q8_0', [17408, 5120])
+    end
+    add_layer.call(0, false)
+    add_layer.call(3, true)
+    add_layer.call(63, true)
+    add.call('output_norm.weight', 'F32', [5120])
+    add.call('output.weight', 'BF16', [5120, 248320])
+    FakeModel.new(meta, tensors, 'fake.gguf')
+  end
+
+  def generic_labels(graph, ops)
+    kernels = graph.instance_variable_get(:@prompt_kernels)
+    ops.map do |kernel, _groups, args|
+      kernel.zero? ? "op#{args.first}" : (kernels&.key(kernel)&.first || 'projection')
+    end
+  end
+
+  def prompt_labels(graph)
+    kernels = graph.instance_variable_get(:@prompt_kernels)
+    graph.instance_variable_get(:@prompt_dispatches).map do |op|
+      kernels&.key(op[0])&.first || "kernel#{op[0]}"
+    end
+  end
+
+  def prompt_opcodes(graph)
+    rows = graph.instance_variable_get(:@prompt_params).unpack('L*').each_slice(16).map(&:first)
+    fused = graph.instance_variable_get(:@prompt_dispatches).flat_map do |kernel, params, _, _|
+      kernel.zero? ? params.unpack('L16').first : []
+    end
+    rows + fused
+  end
+
+  def prompt_words(op)
+    op[1].unpack('L16')
+  end
+
+  def chat_prompt(messages, tools = [], choice = 'auto', sampling:, kwargs: {})
+    chat = Citron::Chat.new(messages, tools, choice, architecture: 'qwen35', template_kwargs: kwargs)
+    chat.prompt(sampling).b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
+  end
+
+  def test_recurrent_decode_uses_silu_gate_and_no_qwen4_fusion
+    graph = Citron::Qwen35.new(fake_model, [0], 8192, batch: 1, checkpoints: false)
+    ops = graph.instance_variable_get(:@dispatches)
+    labels = ops.each_index.map { |i| graph.dispatch_label(i) }
+    assert_includes labels, 'qwen4_delta_scalar'
+    assert_includes labels, 'decode_op_3'
+    refute_includes labels, 'qwen4_ssm_gate_q8'
+    refute_includes labels, 'qwen4_recurrent_pack'
+    kernels = graph.instance_variable_get(:@prompt_kernels)
+    names = kernels.keys.map(&:first)
+    refute_includes names, 'qwen4_ssm_gate_q8'
+    refute_includes names, 'qwen4_recurrent_pack'
+    refute_includes names, 'qwen35_delta_input'
+  end
+
+  def test_fused_projection_dest_and_quantized_buffer_are_distinct
+    graph = Citron::Qwen35.new(fake_model, [0], 8192, batch: 1, checkpoints: false)
+    ops = graph.instance_variable_get(:@dispatches)
+    weights = graph.instance_variable_get(:@weights)
+    offsets = weights.transform_values { |o, t, _| [o, t.name] }
+    qkvz = ops.find { |kernel, _, args| kernel.zero? && args.first == 1 }[2][1]
+    projections = ops.select { |kernel, _, args| kernel >= Citron::Graph::KERNELS.size && args[3] == 5120 }
+    qkv = projections.find { |_, _, args| args[4] == offsets.fetch('blk.0.attn_qkv.weight').first }
+    gate = projections.find { |_, _, args| args[4] == offsets.fetch('blk.0.attn_gate.weight').first }
+    assert_equal qkvz, qkv[2][2]
+    assert_equal qkvz + 10240, gate[2][2]
+    refute_equal qkv[2][2], qkv[2][1]
+    refute_equal gate[2][2], gate[2][1]
+    assert_equal 16384, qkv[2][9]
+    assert_equal 16384, gate[2][9]
+  end
+
+  def test_head_output_projection_allocates_logits_vector
+    graph = Citron::Qwen35.new(fake_model, [], 8192, logits: true, greedy: false, candidates: 0, batch: 1)
+    ops = graph.instance_variable_get(:@dispatches)
+    projection = ops.find { |kernel, _, args| kernel >= Citron::Graph::KERNELS.size }
+    assert_equal 248320, graph.instance_variable_get(:@output_size)
+    assert_equal projection[2][2], graph.output
+    refute_equal projection[2][2], projection[2][1]
+    assert_equal graph.instance_variable_get(:@words), graph.output + 248320
+  end
+
+  def test_recurrent_prompt_projects_separate_qkv_gate_and_alpha_beta
+    graph = Citron::Qwen35.new(fake_model, [0], 8192, batch: 768, checkpoints: false)
+    dispatches = graph.instance_variable_get(:@prompt_dispatches)
+    labels = prompt_labels(graph)
+    assert_includes labels, 'qwen4_dense_wmma'
+    assert_includes labels, 'qwen4_projection_prompt'
+    assert_includes labels, 'qwen4_delta_wave'
+    refute_includes labels, 'qwen4_ssm_gate_q8'
+    refute_includes labels, 'qwen4_recurrent_pack'
+    refute_includes labels, 'qwen35_delta_input'
+
+    dense = dispatches.select { |op| labels[dispatches.index(op)] == 'qwen4_dense_wmma' }
+    dense_5120 = dense.select { |op| prompt_words(op)[3] == 5120 }
+    assert_equal [80, 48], dense_5120.map { |op| op[2] }
+    assert_equal [16384, 16384], dense_5120.map { |op| prompt_words(op)[9] }
+    assert_equal [6, 6], dense_5120.map { |op| op[3] }
+
+    alpha_beta = dispatches.select do |op|
+      labels[dispatches.index(op)] == 'qwen4_projection_prompt' &&
+        prompt_words(op)[3] == 5120 && prompt_words(op)[9] == 48
+    end
+    assert_equal 2, alpha_beta.size
+    assert_equal [6, 6], alpha_beta.map { |op| op[2] }
+    assert_equal [48, 48], alpha_beta.map { |op| op[3] }
+
+    wave = dispatches.select { |op| labels[dispatches.index(op)] == 'qwen4_delta_wave' }
+    assert_equal 1, wave.size
+    assert_equal 3072, wave.first[2]
+    assert_equal 1, wave.first[3]
+    words = prompt_words(wave.first)
+    assert_equal [16, 48, 768], words[4, 3]
+  end
+
+  def test_full_attention_uses_base_cache_and_matrix_prompt_path
+    graph = Citron::Qwen35.new(fake_model, [3], 8192, batch: 32, checkpoints: false)
+    assert_equal [0, graph.position, 8192], graph.send(:attention_selection, 0)
+    assert_equal false, graph.instance_variable_get(:@sparse)
+    kv = graph.instance_variable_get(:@kv_layout)
+    assert_equal 2, kv.size
+    assert_equal [288, 288], kv.map { |_, stride, _| stride }
+    assert_equal [1, 1], kv.map { |_, _, ratio| ratio }
+    assert graph.instance_variable_get(:@matrix_partials).any?
+    labels = prompt_labels(graph)
+    assert_includes labels, 'prompt_attention'
+    assert_includes labels, 'decode_qwen4_prompt'
+    refute_includes labels, 'qwen4_sparse_tiles'
+    refute_includes labels, 'qwen4_attention_prompt'
+    opcodes = prompt_opcodes(graph)
+    assert_includes opcodes, 14
+    assert_includes opcodes, 13
+    assert_includes opcodes, 6
+    assert_includes opcodes, 5
+    refute_includes opcodes, 7
+  end
+
+  def test_cache_only_last_layer_keeps_kv_writes_and_drops_attention_and_ffn
+    model = fake_model
+    graph = Citron::Qwen35PromptGraph.new(model, [63], 8192, batch: 32, prompt_tokens: 98,
+                                          prompt_cache_layer: 63, checkpoints: false)
+    sequence = graph.instance_variable_get(:@cache_only_prompt)
+    assert sequence
+    assert_equal 7, sequence.size
+    labels = generic_labels(graph, sequence)
+    assert_equal 2, labels.count('op6')
+    assert_equal 1, labels.count('op5')
+    refute_includes labels, 'op7'
+    refute_includes labels, 'op13'
+    refute sequence.any? { |kernel, _, _| kernel == 1 }
+    unused = graph.instance_variable_get(:@unused_prompt_queries)
+    assert_equal 1, unused.size
+    refute sequence.any? { |kernel, _, args| kernel.zero? && args.first == 5 && unused.include?(args[1]) }
+    refute sequence.any? { |kernel, _, args| kernel >= Citron::Graph::KERNELS.size && unused.include?(args[2]) }
+    weights = graph.instance_variable_get(:@weights)
+    offsets = weights.transform_values { |o, t, _| [o, t.name] }
+    attn_k = offsets.fetch('blk.63.attn_k.weight').first
+    attn_v = offsets.fetch('blk.63.attn_v.weight').first
+    attn_q = offsets.fetch('blk.63.attn_q.weight').first
+    projections = sequence.select { |kernel, _, args| kernel >= Citron::Graph::KERNELS.size && args[3] == 5120 }
+    assert_equal 2, projections.size
+    assert_equal [attn_k, attn_v], projections.map { |_, _, args| args[4] }
+    refute_includes projections.map { |_, _, args| args[4] }, attn_q
+
+    prompt_labels = prompt_labels(graph)
+    assert_equal 2, prompt_labels.count('tile_prompt')
+    assert_equal 4, prompt_labels.count('decode_qwen4_prompt')
+    assert_equal 1, prompt_labels.count('prepare_prompt')
+    refute_includes prompt_labels, 'prompt_attention'
+    refute_includes prompt_labels, 'qwen4_dense_wmma'
+    fused = graph.instance_variable_get(:@prompt_dispatches).select { |kernel, _, _, _| kernel.zero? }
+    assert_empty fused
+    assert_equal ['op0', 'projection', 'op5', 'op6'], labels.uniq
+    refute_includes labels, 'op13'
+    refute_includes labels, 'op14'
+  end
+
+  def test_tail_modes_for_cached_qwen35_widths
+    assert_equal [[16, 20], [8, 25], [4, 26], [2, 27]], Citron::Qwen35PromptGraph.tail_modes(32, 98)
+    assert_equal [[128, 20], [64, 25], [32, 14], [16, 27], [8, 21], [2, 26]],
+                 Citron::Qwen35PromptGraph.tail_modes(768, 4095)
+    [32, 768].each do |batch|
+      modes = Citron::Qwen35PromptGraph.tail_modes(batch, 4095)
+      widths, slots = modes.transpose
+      assert_equal widths.uniq.sort.reverse, widths
+      assert_equal slots.uniq, slots
+      assert_empty slots & [Citron::Compute::SAVE_STATE, Citron::Compute::LOAD_STATE]
+    end
+  end
+
+  def test_completion_graph_builds_tail_schedules_for_cached_widths
+    model = fake_model
+    graph32 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 32, prompt_tokens: 98,
+                                                prompt_cache_layer: 63, checkpoints: false)
+    tails32 = graph32.instance_variable_get(:@tails)
+    assert_equal [20, 25, 26, 27], tails32.keys
+    assert_equal [16, 8, 4, 2], tails32.values.map(&:first)
+
+    graph768 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 768, prompt_tokens: 4095,
+                                                 prompt_cache_layer: 63, checkpoints: false)
+    tails768 = graph768.instance_variable_get(:@tails)
+    assert_equal [20, 25, 14, 27, 21, 26], tails768.keys
+    assert_equal [128, 64, 32, 16, 8, 2], tails768.values.map(&:first)
+  end
+
+  def test_verifier_graph_saves_pre_batch_history_and_verifies_rows
+    graph = Citron::Qwen35VerifierGraph.new(fake_model, [0], 8192, batch: 32, checkpoints: false)
+    verify = graph.instance_variable_get(:@verify)
+    assert_equal [8, 7, 6, 5, 4, 3, 2], verify.keys
+    labels2 = verify[2][2].map do |op|
+      kernels = graph.instance_variable_get(:@prompt_kernels)
+      kernels&.key(op[0])&.first || "kernel#{op[0]}"
+    end
+    assert_includes labels2, 'qwen35_delta_input'
+    assert_includes labels2, 'qwen35_verify_delta'
+
+    delta_input = verify[2][2].find { |op| op[0] == graph.instance_variable_get(:@prompt_kernels).fetch(['qwen35_delta_input', nil, nil]) }
+    assert delta_input
+    words = delta_input[1].unpack('L16')
+    assert_equal 40, delta_input[2]
+    assert_equal 2, words[5]
+    assert_equal 30720, words[15]
+
+    saved = graph.instance_variable_get(:@prefix_states).values.first
+    assert_equal 30720, graph.instance_variable_get(:@strides).fetch(saved)
+    assert_equal 1, graph.instance_variable_get(:@recurrent_commits).size
+    commit = graph.instance_variable_get(:@commit_kernel)
+    assert_equal 'qwen35_delta_commit', graph.instance_variable_get(:@prompt_kernels).key(commit)&.first
+    assert graph.active_weight_bytes > 0
+  end
+
+  def test_verifier_head_graph_builds_verify_widths
+    graph = Citron::Qwen35VerifierGraph.new(fake_model, [], 8192, batch: 8, logits: true, checkpoints: false)
+    assert_equal 248320, graph.vocab_size
+    assert graph.raw_logits
+    assert_equal [8, 7, 6, 5, 4, 3, 2], graph.instance_variable_get(:@verify).keys
+  end
+
+  def test_plain_embedding_gathers_single_shard_rows
+    Tempfile.create('qwen35-emb') do |file|
+      file.write("\0" * (34 * 4))
+      file.flush
+      tensor = FakeTensor.new('token_embd.weight', 'Q8_0', [32, 4], 0)
+      model = FakeModel.new({}, { 'token_embd.weight' => tensor }, file.path)
+      embedding = Citron::Qwen35Embedding.new(model)
+      assert_equal 32, embedding.width
+      assert_equal 4, embedding.vocab
+      assert_equal "\0" * (2 * 32 * 4), embedding.tokens([0, 1])
+      assert_nil embedding.checkpoint
+      assert_nil embedding.restore([])
+      assert_nil embedding.advance_history(0)
+      embedding.close
+    end
+  end
+
+  def test_qwen35_chat_template_default_and_thinking_modes
+    xhigh = Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35')
+    instruction = Citron::Sampling.qwen35_instructions('xhigh')
+    expected = "<|im_start|>system\n#{instruction}<|im_end|>\n" \
+               "<|im_start|>user\nHi<|im_end|>\n" \
+               "<|im_start|>assistant\n<think>\n"
+    assert_equal expected, chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }], sampling: xhigh)
+
+    off = Citron::Sampling.new(reasoning: 'off', architecture: 'qwen35')
+    expected_off = "<|im_start|>user\nHi<|im_end|>\n" \
+                   "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert_equal expected_off, chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }],
+                                           sampling: xhigh, kwargs: { 'enable_thinking' => false })
+    assert_equal expected_off, chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }], sampling: off)
+
+    medium = Citron::Sampling.new(reasoning: 'medium', architecture: 'qwen35')
+    expected_medium = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert_equal expected_medium, chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }], sampling: medium)
+
+    low = Citron::Sampling.new(reasoning: 'low', architecture: 'qwen35')
+    expected_low = "<|im_start|>system\n#{Citron::Sampling.qwen35_instructions('low')}<|im_end|>\n" \
+                   "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert_equal expected_low, chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }], sampling: low)
+  end
+
+  def test_qwen35_chat_template_system_and_tools
+    xhigh = Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35')
+    instruction = Citron::Sampling.qwen35_instructions('xhigh')
+    messages = [{ 'role' => 'system', 'content' => 'Use stock.' }, { 'role' => 'user', 'content' => '007' }]
+    expected = "<|im_start|>system\n#{instruction}\n\nUse stock.<|im_end|>\n" \
+               "<|im_start|>user\n007<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert_equal expected, chat_prompt(messages, sampling: xhigh)
+
+    tool = { 'type' => 'function',
+             'function' => { 'name' => 'stock',
+                             'parameters' => { 'properties' => { 'sku' => { 'type' => 'string' } } } } }
+    prompt = chat_prompt(messages, [tool], sampling: xhigh)
+    assert_includes prompt, "<|im_start|>system\n#{instruction}\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n"
+    assert_includes prompt, JSON.generate(tool)
+    assert_includes prompt, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:"
+    assert_includes prompt, "<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format"
+    assert_includes prompt, "\n\nUse stock.<|im_end|>\n<|im_start|>user\n007<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  end
+
+  def test_qwen35_chat_template_tool_response_grouping_and_calls
+    xhigh = Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35')
+    call = { 'type' => 'function', 'function' => { 'name' => 'lookup', 'arguments' => '{}' } }
+    messages = [
+      { 'role' => 'user', 'content' => 'Look it up.' },
+      { 'role' => 'assistant', 'content' => nil, 'reasoning_content' => 'thinking', 'tool_calls' => [call] },
+      { 'role' => 'tool', 'content' => 'ready' }
+    ]
+    expected = "<|im_start|>assistant\n<think>\nthinking\n</think>\n\n" \
+               "<tool_call>\n<function=lookup>\n</function>\n</tool_call><|im_end|>\n" \
+               "<|im_start|>user\n<tool_response>\nready\n</tool_response><|im_end|>\n" \
+               "<|im_start|>assistant\n<think>\n"
+    prompt = chat_prompt(messages, sampling: xhigh)
+    assert_includes prompt, expected
+
+    second_call = { 'function' => { 'name' => 'lookup', 'arguments' => '' } }
+    grouped = [
+      { 'role' => 'user', 'content' => 'Look it up.' },
+      { 'role' => 'assistant', 'content' => nil, 'tool_calls' => [call, second_call] },
+      { 'role' => 'tool', 'content' => 'r1' },
+      { 'role' => 'tool', 'content' => 'r2' }
+    ]
+    prompt = chat_prompt(grouped, sampling: xhigh)
+    assert_includes prompt, "<tool_call>\n<function=lookup>\n</function>\n</tool_call>\n" \
+                            "<tool_call>\n<function=lookup>\n</function>\n</tool_call><|im_end|>\n" \
+                            "<|im_start|>user\n<tool_response>\nr1\n</tool_response>\n" \
+                            "<tool_response>\nr2\n</tool_response><|im_end|>\n"
+  end
+
+  def test_qwen35_chat_template_preserve_thinking_and_multi_step_detection
+    xhigh = Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35')
+    messages = [
+      { 'role' => 'user', 'content' => 'Hi' },
+      { 'role' => 'assistant', 'content' => 'ok', 'reasoning_content' => 'secret' },
+      { 'role' => 'user', 'content' => 'Again' }
+    ]
+    prompt = chat_prompt(messages, sampling: xhigh, kwargs: { 'preserve_thinking' => false })
+    assert_includes prompt, "<|im_start|>assistant\nok<|im_end|>"
+    refute_includes prompt, "<|im_start|>assistant\n<think>\nsecret"
+
+    trailing = [
+      { 'role' => 'user', 'content' => 'Hi' },
+      { 'role' => 'assistant', 'content' => 'ok', 'reasoning_content' => 'secret' }
+    ]
+    prompt = chat_prompt(trailing, sampling: xhigh, kwargs: { 'preserve_thinking' => false })
+    assert_includes prompt, "<|im_start|>assistant\n<think>\nsecret\n</think>\n\nok<|im_end|>"
+
+    assert_raises(ArgumentError) do
+      chat_prompt([{ 'role' => 'user', 'content' => '<tool_response>ready</tool_response>' }], sampling: xhigh)
+    end
+    assert_raises(ArgumentError) do
+      chat_prompt([{ 'role' => 'tool', 'content' => 'ready' }], sampling: xhigh)
+    end
+    assert_raises(ArgumentError) do
+      chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }, { 'role' => 'system', 'content' => 'x' }], sampling: xhigh)
+    end
+  end
+
+  def test_qwen35_chat_template_rejects_bad_thinking_and_effort_settings
+    xhigh = Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35')
+    assert_raises(ArgumentError) do
+      chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }], sampling: xhigh,
+                  kwargs: { 'enable_thinking' => 'false' })
+    end
+    assert_raises(ArgumentError) do
+      chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }], sampling: xhigh,
+                  kwargs: { 'enable_thinking' => true, 'reasoning_effort' => 'high' })
+    end
+    prompt = chat_prompt([{ 'role' => 'user', 'content' => 'Hi' }], sampling: xhigh,
+                         kwargs: { 'enable_thinking' => false, 'reasoning_effort' => 'high' })
+    assert_equal "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", prompt
+  end
+
+  def test_qwen35_chat_template_images_and_vision_ids
+    xhigh = Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35')
+    messages = [{ 'role' => 'user',
+                  'content' => [{ 'type' => 'text', 'text' => 'describe' },
+                                { 'type' => 'image_url',
+                                  'image_url' => { 'url' => 'data:image/png;base64,AAAA' } }] }]
+    chat = Citron::Chat.new(messages, [], 'auto', architecture: 'qwen35')
+    prompt = chat.prompt(xhigh).b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
+    assert_includes prompt, "describe<|vision_start|><|image_pad|><|vision_end|>"
+    assert_equal 1, chat.images.size
+    assert_equal 3, chat.images.first.bytesize
+
+    prompt = chat_prompt(messages, sampling: xhigh, kwargs: { 'add_vision_id' => true })
+    assert_includes prompt, "Picture 1: <|vision_start|><|image_pad|><|vision_end|>"
+  end
+
+  def test_qwen35_prefill_batch_tuning
+    model = fake_model
+    assert_equal 32, Citron::Qwen35.prefill_batch(63, model: model, capacity: 4096)
+    assert_equal 768, Citron::Qwen35.prefill_batch(64, model: model, capacity: 4096)
+    assert_equal 768, Citron::Qwen35.prefill_batch(4096, model: model, capacity: 4096)
+    assert_equal 512, Citron::Qwen35.prefill_batch(64, verifier: true, model: model, capacity: 4096)
+    requantized = FakeModel.new(model.metadata.merge('general.file_type' => 15), model.tensors, model.path)
+    assert_equal 32, Citron::Qwen35.prefill_batch(100, model: requantized, capacity: 4096)
+    assert_equal 768, Citron::Qwen35.prefill_batch(4096, model: requantized, capacity: 4096)
+    assert_raises(ArgumentError) { Citron::Qwen35.prefill_batch(100, model: model, looped: 'adapter') }
+  end
+
+  def test_qwen35_sampling_efforts_defaults_and_prompt_formatting
+    assert_equal %w[low medium xhigh], Citron::Sampling.efforts('qwen35')
+    assert_equal %w[low medium xhigh], Citron::Sampling.caps_efforts('qwen35')
+    assert_equal %w[off low medium xhigh], Citron::Sampling.allowed_efforts('qwen35')
+    assert_equal 'xhigh', Citron::Sampling.default_effort('qwen35')
+    assert_equal %w[minimal high max], Citron::Sampling.rejected_efforts('qwen35')
+    assert_equal %w[minimal medium max], Citron::Sampling.rejected_efforts('qwen4exp')
+    assert_equal %w[off low high xhigh], Citron::Sampling.efforts('qwen4exp')
+    assert_equal %w[low high xhigh], Citron::Sampling.caps_efforts('qwen4exp')
+    assert_equal %w[off low high xhigh], Citron::Sampling.allowed_efforts('qwen4exp')
+    assert_equal 'high', Citron::Sampling.default_effort('qwen4exp')
+
+    %w[off low medium xhigh].each do |effort|
+      settings = Citron::Sampling.new(reasoning: effort, architecture: 'qwen35')
+      assert_equal effort == 'off' ? 0.7 : 1.0, settings.temperature
+      assert_equal effort == 'off' ? 0.80 : 0.95, settings.top_p
+      assert_equal effort == 'off' ? 1.5 : 0.0, settings.presence_penalty
+    end
+    %w[high minimal max].each do |effort|
+      assert_raises(ArgumentError) { Citron::Sampling.new(reasoning: effort, architecture: 'qwen35') }
+    end
+
+    plain = "hello\n"
+    xhigh = Citron::Sampling.for_prompt(plain, architecture: 'qwen35')
+    assert_equal 'xhigh', xhigh.reasoning
+    assert_equal "<|im_start|>system\n#{Citron::Sampling.qwen35_instructions('xhigh')}<|im_end|>\n" \
+                 "<|im_start|>user\nhello\n<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 xhigh.format_prompt(plain)
+    off = Citron::Sampling.for_prompt(plain, reasoning: 'off', architecture: 'qwen35')
+    assert_equal "<|im_start|>user\nhello\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                 off.format_prompt(plain)
+    medium = Citron::Sampling.new(reasoning: 'medium', architecture: 'qwen35')
+    assert_equal "<|im_start|>user\nhello\n<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 medium.format_prompt(plain)
+    low = Citron::Sampling.new(reasoning: 'low', architecture: 'qwen35')
+    assert_equal "<|im_start|>system\n#{Citron::Sampling.qwen35_instructions('low')}<|im_end|>\n" \
+                 "<|im_start|>user\nhello\n<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 low.format_prompt(plain)
+  end
+
+  def test_qwen35_sampling_formats_raw_chat_prompt_system_header
+    xhigh_instruction = Citron::Sampling.qwen35_instructions('xhigh')
+    raw = "<|im_start|>system\n#{xhigh_instruction}\n\nUse stock.<|im_end|>\n" \
+          "<|im_start|>user\nHi<|im_end|>\n"
+    low = Citron::Sampling.new(reasoning: 'low', architecture: 'qwen35')
+    assert_equal "<|im_start|>system\n#{Citron::Sampling.qwen35_instructions('low')}\n\nUse stock.<|im_end|>\n" \
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 low.format_prompt(raw)
+    off = Citron::Sampling.new(reasoning: 'off', architecture: 'qwen35')
+    assert_equal "<|im_start|>system\nUse stock.<|im_end|>\n" \
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                 off.format_prompt(raw)
+
+    empty_system = "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
+    assert_equal "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                 off.format_prompt(empty_system)
+    xhigh = Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35')
+    assert_equal "<|im_start|>system\n#{xhigh_instruction}<|im_end|>\n" \
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 xhigh.format_prompt(empty_system)
+
+    no_system = "<|im_start|>user\nHi<|im_end|>\n"
+    assert_equal "<|im_start|>system\n#{xhigh_instruction}<|im_end|>\n" \
+                 "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                 xhigh.format_prompt(no_system)
+  end
+
+  def test_qwen35_generation_temperature_starts_after_think_newline
+    sampling = Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35', reasoning_temperature: 0.2)
+    tokens = { '<think>' => [100], "\n" => [101], '</think>' => [102] }
+    Citron::Vocab.stub(:tokens, ->(_vocab, text) { tokens.fetch(text) }) do
+      assert_equal 0.2, sampling.for_generation(:vocab, [100, 101]).temperature
+      assert_equal 0.2, sampling.for_generation(:vocab, [100]).temperature
+      assert_equal 1.0, sampling.for_generation(:vocab, [102, 101]).temperature
+      assert_equal 1.0, sampling.for_generation(:vocab, [101]).temperature
+    end
+  end
+end
