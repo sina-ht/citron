@@ -367,3 +367,68 @@ existing sampling/native/workspace suites.
   on Strix Halo even at 256K context, so quantization is deferred for the primary target.
   MTP adds block 64 weights plus shared head loading on the draft decode graph; on XTX this
   would also need requantization/weight sharing before MTP fits.
+
+## 10. MTP performance comparison vs llama.cpp (Strix Halo)
+
+Benchmark setup: same stock Qwen35 Q8_K_P file, Strix Halo (`AMD Radeon 8060S Graphics`,
+RADV), context 4096, greedy sampling (`temperature=0`, `top_k=1`, `seed=1`, reasoning off),
+max 12 or 64 tokens. Draft width is matched: Citron `mtp_width: 4` (3 proposals + anchor =
+block 4) corresponds to llama.cpp `--spec-draft-n-max 3` (3 drafts + anchor). Citron used
+its Ruby API (3-run medians for 12-token runs, 2-run medians for 64-token runs); llama.cpp
+used `llama-cli` with a fresh process per prompt (3-run medians for 12-token, 2-run medians
+for 64-token); fresh `llama-server` runs were used for acceptance stats. Prompt tokens were
+13, 20, 170, and 620.
+
+**12-token runs (median).**
+
+| Prompt tokens | Citron prompt eval | llama.cpp prompt eval | Citron gen | llama.cpp gen | Citron total | llama.cpp total | llama.cpp speedup |
+|---|---|---|---|---|---|---|---|
+| 13 | 29.5 t/s | 30.7 t/s | 13.82 t/s | 15.7 t/s | 1.02 s | 1.00 s | ~2% |
+| 20 | 34.4 t/s | 48.0 t/s | 11.50 t/s | 11.7 t/s | 1.54 s | 1.36 s | ~13% |
+| 170 | 145.0 t/s | 210.9 t/s | 8.65 t/s | 12.2 t/s | 2.44 s | 1.71 s | ~43% |
+| 620 | 179.9 t/s | 344.6 t/s | 8.59 t/s | 11.6 t/s | 4.73 s | 2.75 s | ~72% |
+
+**64-token sustained runs (median).**
+
+| Prompt tokens | Citron prompt eval | llama.cpp prompt eval | Citron gen | llama.cpp gen | Citron total | llama.cpp total | llama.cpp speedup |
+|---|---|---|---|---|---|---|---|
+| 170 | 145.0 t/s | 212.7 t/s | 13.82 t/s | 16.9 t/s | 5.73 s | 4.53 s | ~27% |
+| 620 | 180.7 t/s | 343.6 t/s | 13.75 t/s | 15.4 t/s | 8.02 s | 5.90 s | ~36% |
+
+**Acceptance stats.** Citron 12-token: 13-token prompt 3 rounds, 9/9 accepted (100%),
+2.667 emitted tokens/round, 45.2 ms draft / 144.1 ms verify / 3.6 ms commit per round;
+20-token prompt 5 rounds, 6/15 accepted (40%), 2.200 emitted/round, 45.0/142.8/3.5 ms;
+170-token prompt 5 rounds, 7/15 accepted (46.7%), 2.200 emitted/round, 45.2/205.8/4.0 ms;
+620-token prompt 5 rounds, 7/15 accepted (46.7%), 2.200 emitted/round, 45.1/206.7/3.7 ms.
+Citron 64-token: both 170 and 620 prompts ran 22 rounds, 43/66 accepted (65.2%), 2.864
+emitted tokens/round; draft/verify/commit were 45.4/158.5/3.0 ms (170) and 45.6/159.2/3.6 ms
+(620). Fresh llama-server 12-token: 13-token prompt draft_n 8 accepted 6 (75%), mean len
+3.00; 20-token prompt 13 accepted 6 (46.2%), mean len 2.20; 170-token prompt 10 accepted 6
+(60%), mean len 2.50; 620-token prompt 12 accepted 6 (50%), mean len 2.20. Fresh
+llama-server 64-token: 170-token prompt draft_n 59 accepted 43 (72.9%), mean len 3.15;
+620-token prompt draft_n 63 accepted 41 (65.1%), mean len 2.86.
+
+**Caveats.** Acceptance metrics use different definitions, and llama.cpp clamps drafts to the
+remaining token budget, so the 12-token stats are not directly comparable (the 64-token stats
+are closer). Prompt eval includes first-token sampling/decode for both implementations;
+generation t/s excludes the first token. For the 13-token prompt llama.cpp's `predicted_n`
+includes the EOS token, so its generation t/s includes one extra EOS step while Citron stops
+at EOS. Greedy outputs diverge on the 170-token prompt (`**Matrix Multiplication** ... takes
+two` in llama.cpp vs `**Matrix multiplication** ... two matrices` in Citron) and later in
+64-token runs; llama.cpp's ordinary server also diverges on that prompt, so this is target
+arithmetic divergence rather than an MTP-specific difference. Throughput comparison remains
+valid. llama.cpp's prompt processing path is faster on Strix Halo (default `n_batch=2048`,
+`n_ubatch=512`), while Citron's MTP verifier prefill uses batch 512. Citron MTP also has
+higher per-round verify/draft cost and lower acceptance on the 170/620 prompts. Relative to
+ordinary decode (~7.2 t/s Citron, ~7.3–7.4 t/s llama.cpp), Citron MTP reaches ~13.8 t/s on
+64-token runs (~1.9x ordinary), while llama.cpp MTP reaches 15.4–16.9 t/s (~2.1–2.3x
+ordinary); on 12-token medium/long runs Citron MTP is ~8.6–8.65 t/s (~1.2x ordinary) versus
+llama.cpp MTP ~11.6–12.2 t/s (~1.6–1.7x ordinary).
+
+**Conclusion.** llama.cpp's MTP implementation is faster on Strix Halo for medium/long
+prompts: prompt eval is ~1.45–1.9x faster, generation is ~1.12–1.41x faster, and total time
+is ~1.27–1.72x faster for 12-token runs and ~1.27–1.36x faster for 64-token runs. On the
+13-token prompt prompt eval is similar and generation is ~1.14x faster in llama.cpp; on the
+20-token prompt llama.cpp prompt eval is ~1.4x faster and generation is similar. Citron MTP
+is correct and improves decode throughput, but it does not yet match llama.cpp MTP's
+throughput on this hardware.
