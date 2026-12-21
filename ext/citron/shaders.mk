@@ -158,13 +158,16 @@ build/qwen4_projection_prompt.spv: shaders/qwen4_projection_prompt.comp shaders/
 QWEN4_PREFILL_SHADERS = build/qwen4_sparse_qk.spv build/qwen4_sparse_value.spv build/qwen4_sparse_end.spv build/qwen4_scores_prompt.spv
 
 QWEN4_PREFILL_SHADERS += build/qwen4_recurrent_pack.spv build/qwen4_mixer_down.spv build/qwen4_delta_wave.spv build/qwen4_sparse_matrix.spv build/qwen4_sparse_matrix_end.spv build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_scores_matrix.spv build/qwen4_combine_norm.spv
-all: $(QWEN4_PREFILL_SHADERS)
+all: $(QWEN4_PREFILL_SHADERS) build/qwen4_dense_wmma256.spv
 
 $(QWEN4_PREFILL_SHADERS): build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
+build/qwen4_dense_wmma256.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=256 -DTOKEN_PANELS=8 $< -o $@
+
 build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_hc_wmma.spv: shaders/qwen4_matrix_half.glsl
-build/qwen4_mixer_down.spv build/qwen4_dense_wmma.spv build/qwen4_scores_matrix.spv build/qwen4_scores_prompt.spv build/qwen4_combine_norm.spv: shaders/private_words.glsl
+build/qwen4_mixer_down.spv build/qwen4_dense_wmma.spv build/qwen4_dense_wmma256.spv build/qwen4_scores_matrix.spv build/qwen4_scores_prompt.spv build/qwen4_combine_norm.spv: shaders/private_words.glsl
 build/qwen4_scores_short.spv: shaders/qwen4_scores_prompt.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DQUERY_ROWS=8 -O $< -o $@
 build/qwen4_recurrent_pack.spv: shaders/wave_sum64.glsl shaders/private_words.glsl
@@ -235,12 +238,14 @@ build/qwen4_attention_prompt_strided.spv: shaders/attention_tile.comp shaders/qw
 build/prepare_prompt_strided.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -DSTRIDED -O $< -o $@
 
-SELECT_STAGES = qwen4_select0 qwen4_select1 qwen4_select2 qwen4_select3 qwen4_sparse_tiles qwen4_ssm_gate_q8 qwen4_delta_input qwen35_delta_input
+SELECT_STAGES = qwen4_select0 qwen4_select1 qwen4_select2 qwen4_select3 qwen4_sparse_tiles qwen4_ssm_gate_q8 qwen35_ssm_gate_q8 qwen4_delta_input qwen35_delta_input
 build/qwen4_delta_input.spv: shaders/qwen4_delta_input.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 build/qwen35_delta_input.spv: shaders/qwen35_delta_input.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 build/qwen4_ssm_gate_q8.spv: shaders/qwen4_ssm_gate_q8.comp shaders/wave_sum64.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+build/qwen35_ssm_gate_q8.spv: shaders/qwen35_ssm_gate_q8.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 build/qwen4_sparse_tiles.spv: shaders/qwen4_sparse_tiles.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -253,7 +258,7 @@ WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attent
     qwen4_norm_prepare qwen4_combine_norm qwen4_projection_prompt qwen4_panel1_prompt qwen4_panel2_prompt qwen4_panel4_prompt \
     qwen4_delta_prompt qwen4_delta_wave qwen4_router8_prompt qwen4_segment_prompt qwen4_router_prompt qwen4_transpose_input \
     qwen4_half_planes_prompt qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
-    qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
+    qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_dense_wmma256 qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
     qwen4_verify_delta qwen4_delta_commit qwen35_verify_delta qwen35_delta_commit qwen4_attention_prompt qwen4_verify_partial qwen4_verify4 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt
 all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))

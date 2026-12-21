@@ -112,7 +112,7 @@ module Citron
             code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
+                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_dense_wmma256 qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
                      else
                        Compute.add_kernel(ctx, code, code.bytesize)
@@ -342,8 +342,8 @@ module Citron
       dest || y
     end
 
-    def matrix(name, x)
-      fused_projection(x, weight(name + '.weight'))
+    def matrix(name, x, residual: 0)
+      fused_projection(x, weight(name + '.weight'), residual: residual)
     end
 
     def output_projection(x) = matrix('output', x)
@@ -371,7 +371,7 @@ module Citron
       cache
     end
 
-    def attention(x)
+    def attention(x, residual: 0)
       dim, heads, kvheads = %w[key_length head_count head_count_kv].map { |k| meta("attention.#{k}") }
       raise 'unsupported attention head width' unless dim <= 256 && dim % 32 == 0
       qg = matrix('attn_q', x)
@@ -416,7 +416,7 @@ module Citron
       else
         record(0, heads, 7, partial, qg, out, dim, selected_pos, tiles)
       end
-      matrix('attn_output', out)
+      matrix('attn_output', out, residual: residual)
     end
   end
 end

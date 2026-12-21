@@ -83,11 +83,11 @@ module Citron
       def tail_modes(batch, tokens=nil)
         # A cached graph outlives its first prompt. Keep progressive tiles for
         # the two cached widths so later remainders do not fall back to width 1.
-        return [[128,20],[64,25],[32,14],[16,27],[8,21],[2,26]] if batch == 768
+        return [[512,28],[128,20],[64,25],[32,14],[16,27],[8,21],[4,29],[2,26]] if batch == 768
         return [[16,20],[8,25],[4,26],[2,27]] if batch == 32
         bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
         short = tokens ? tokens%batch%32 : 0
-        modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+        modes = [[bulk,20],[64,30],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
         return modes unless batch == 4096 && tokens
         (modes + [[batch-128,25],[1024,26],[256,27]]).uniq(&:first).sort_by { |width,_| -width }
       end

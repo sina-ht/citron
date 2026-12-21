@@ -92,12 +92,11 @@ module Citron
       @layer = layer
       start = @dispatches.size
       mixed = norm(x, 'attn_norm', @emb)
-      branch = full_attention?(layer) ? attention(mixed) : recurrent(mixed)
-      x = elementwise(4, branch, x, @emb)
+      branch = full_attention?(layer) ? attention(mixed, residual: x) : recurrent(mixed, residual: x)
+      x = branch
       normalized = norm(x, 'post_attention_norm', @emb)
       hidden = fused_projection(normalized, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
-      ffn = matrix('ffn_down', hidden)
-      output = elementwise(4, ffn, x, @emb)
+      output = matrix('ffn_down', hidden, residual: x)
       if @prompt_cache_layer == layer
         prefix = @dispatches.drop(start)
         cache = prefix.rindex { |kernel,_,args| kernel==0 && args.first==6 }
@@ -118,7 +117,7 @@ module Citron
       @dispatches
     end
 
-    def recurrent(x)
+    def recurrent(x, residual: 0)
       width, kh, vh = %w[state_size group_count time_step_rank].map { |k| meta("ssm.#{k}") }
       channels = width * (2*kh+vh)
       z = width * vh
@@ -154,9 +153,35 @@ module Citron
         end
       end
       gate = view(qkvz, channels)
+      start = @dispatches.size
       normalized = norm(core, 'ssm_norm', width, vh)
       gated = elementwise(3, gate, normalized, width*vh)
-      matrix('ssm_out', gated)
+      output = matrix('ssm_out', gated, residual: residual)
+      norm_op, _, pack_op = @dispatches[start,3]
+      if width == 128 && pack_op[0] == 2 && pack_op[2][0] == gated
+        norm_weight, eps, qx = norm_op[2][2], norm_op[2][5], pack_op[2][5]
+        row_unit(norm_op, pack_op, tails: true) do |stride|
+          params = [core,norm_weight,gate,gated,qx,eps,*[core,gate,gated,qx].map(&stride),128]
+          [[prompt_kernel('qwen35_ssm_gate_q8'),vh,params]]
+        end
+        if @batch>=64 && TILES.key?(weight('ssm_out.weight')[1].type)
+          @recurrent_pack[normalized] = [gate,gated,@quantized.fetch(gated)]
+          @recurrent_gated[gated] = true
+        end
+      end
+      output
+    end
+
+    def prompt_op(kernel, groups, args, first, count)
+      if first.zero? && count >= 64 && kernel.zero? && args.first.zero? && (pack = @recurrent_pack[args[3]])
+        gate, gated, q8 = pack
+        params = [args[1], args[2], gate, gated, q8, args[5],
+                  @strides.fetch(args[1]), @strides.fetch(gate), @strides.fetch(gated), @strides.fetch(q8), args[4]]
+        @prompt_dispatches << [prompt_kernel('qwen35_ssm_gate_q8'), params.pack('L*').ljust(64, "\0"), groups, count]
+        return
+      end
+      return if first.zero? && count >= 64 && kernel.zero? && args.first == 3 && @recurrent_gated.key?(args[3])
+      super
     end
   end
 

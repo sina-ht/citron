@@ -445,8 +445,8 @@ module Citron
       super
     end
 
-    def matrix(name,x)
-      y = super
+    def matrix(name,x,residual: 0)
+      y = super(name,x,residual: residual)
       if @prompt_cache_layer && @layer==@prompt_cache_layer && %w[attn_q indexer.q_proj].include?(name)
         @unused_prompt_queries << y
       end
@@ -492,9 +492,9 @@ module Citron
     end
 
     # Sparse attention and its op13 merge for decode and verification rows.
-    def attention(x)
+    def attention(x, residual: 0)
       start = @dispatches.size
-      output = super
+      output = super(x, residual: residual)
       i = @dispatches.index.with_index { |op,k| k >= start && op[0] == 1 }
       tile_op, merge_op = @dispatches[i,2] if i
       if tile_op && sparse_tiles?(tile_op[2])
@@ -645,7 +645,11 @@ module Citron
         rows = weight_rows(args[4]) || args[9]
         if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
-          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),rows/128,@batch/128]
+          if @batch >= 256 && (@batch%256).zero?
+            @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma256'),args.pack('L16'),rows/128,@batch/256]
+          else
+            @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),rows/128,@batch/128]
+          end
           return
         end
         if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&

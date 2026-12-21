@@ -127,11 +127,13 @@ class Qwen35Test < Minitest::Test
     ops = graph.instance_variable_get(:@dispatches)
     labels = ops.each_index.map { |i| graph.dispatch_label(i) }
     assert_includes labels, 'qwen4_delta_scalar'
-    assert_includes labels, 'decode_op_3'
+    assert_includes labels, 'qwen35_ssm_gate_q8'
+    refute_includes labels, 'decode_op_3'
     refute_includes labels, 'qwen4_ssm_gate_q8'
     refute_includes labels, 'qwen4_recurrent_pack'
     kernels = graph.instance_variable_get(:@prompt_kernels)
     names = kernels.keys.map(&:first)
+    assert_includes names, 'qwen35_ssm_gate_q8'
     refute_includes names, 'qwen4_ssm_gate_q8'
     refute_includes names, 'qwen4_recurrent_pack'
     refute_includes names, 'qwen35_delta_input'
@@ -168,18 +170,20 @@ class Qwen35Test < Minitest::Test
     graph = Citron::Qwen35.new(fake_model, [0], 8192, batch: 768, checkpoints: false)
     dispatches = graph.instance_variable_get(:@prompt_dispatches)
     labels = prompt_labels(graph)
-    assert_includes labels, 'qwen4_dense_wmma'
+    assert_includes labels, 'qwen4_dense_wmma256'
     assert_includes labels, 'qwen4_projection_prompt'
     assert_includes labels, 'qwen4_delta_wave'
+    assert_includes labels, 'qwen35_ssm_gate_q8'
+    refute_includes labels, 'qwen4_dense_wmma'
     refute_includes labels, 'qwen4_ssm_gate_q8'
     refute_includes labels, 'qwen4_recurrent_pack'
     refute_includes labels, 'qwen35_delta_input'
 
-    dense = dispatches.select { |op| labels[dispatches.index(op)] == 'qwen4_dense_wmma' }
+    dense = dispatches.select { |op| labels[dispatches.index(op)] == 'qwen4_dense_wmma256' }
     dense_5120 = dense.select { |op| prompt_words(op)[3] == 5120 }
     assert_equal [80, 48], dense_5120.map { |op| op[2] }
     assert_equal [16384, 16384], dense_5120.map { |op| prompt_words(op)[9] }
-    assert_equal [6, 6], dense_5120.map { |op| op[3] }
+    assert_equal [3, 3], dense_5120.map { |op| op[3] }
 
     alpha_beta = dispatches.select do |op|
       labels[dispatches.index(op)] == 'qwen4_projection_prompt' &&
@@ -261,14 +265,15 @@ class Qwen35Test < Minitest::Test
 
   def test_tail_modes_for_cached_qwen35_widths
     assert_equal [[16, 20], [8, 25], [4, 26], [2, 27]], Citron::Qwen35PromptGraph.tail_modes(32, 98)
-    assert_equal [[128, 20], [64, 25], [32, 14], [16, 27], [8, 21], [2, 26]],
+    assert_equal [[512, 28], [128, 20], [64, 25], [32, 14], [16, 27], [8, 21], [4, 29], [2, 26]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 4095)
+    verifier_modes = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 24]
     [32, 768].each do |batch|
       modes = Citron::Qwen35PromptGraph.tail_modes(batch, 4095)
       widths, slots = modes.transpose
       assert_equal widths.uniq.sort.reverse, widths
       assert_equal slots.uniq, slots
-      assert_empty slots & [Citron::Compute::SAVE_STATE, Citron::Compute::LOAD_STATE]
+      assert_empty slots & [Citron::Compute::SAVE_STATE, Citron::Compute::LOAD_STATE, *verifier_modes]
     end
   end
 
@@ -283,8 +288,8 @@ class Qwen35Test < Minitest::Test
     graph768 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 768, prompt_tokens: 4095,
                                                  prompt_cache_layer: 63, checkpoints: false)
     tails768 = graph768.instance_variable_get(:@tails)
-    assert_equal [20, 25, 14, 27, 21, 26], tails768.keys
-    assert_equal [128, 64, 32, 16, 8, 2], tails768.values.map(&:first)
+    assert_equal [28, 20, 25, 14, 27, 21, 29, 26], tails768.keys
+    assert_equal [512, 128, 64, 32, 16, 8, 4, 2], tails768.values.map(&:first)
   end
 
   def test_verifier_graph_saves_pre_batch_history_and_verifies_rows
@@ -556,7 +561,6 @@ class Qwen35Test < Minitest::Test
     assert graph.hidden_output
     labels = generic_labels(graph, graph.instance_variable_get(:@dispatches))
     assert_operator labels.count('op0'), :>=, 3
-    assert_includes labels, 'op4'
     assert_includes labels, 'op6'
     assert_includes labels, 'op13'
     assert_equal graph.instance_variable_get(:@dispatches), graph.send(:prompt_operations)
