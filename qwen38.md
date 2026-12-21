@@ -34,7 +34,7 @@ Hardware:
 | Tensor layout | Legacy (non-fused): `attn_qkv` [5120, 10240] + `attn_gate` [5120, 6144]; `ssm_beta` [5120, 48] + `ssm_alpha` [5120, 48] — Qwen4's file instead has fused `attn_qkv_gate` / `ssm_beta_alpha` |
 | Metadata | `qwen35.*` namespace uses the **same canonical key names** Citron already reads (`ssm.state_size/group_count/time_step_rank`, `attention.*`, `rope.*`, `embedding_length`, `context_length`, `block_count`, `nextn_predict_layers`) — only the prefix differs. `attention.recurrent_layers` is absent; layer type comes from `full_attention_interval` |
 | MTP (block 64) | `eh_proj` [10240, 5120] BF16 + `enorm`/`hnorm`/`shared_head_norm` + a full-attention + dense-FFN block; `nextn.embed_tokens` / `nextn.shared_head_head` absent → reuses shared `token_embd` and `output.weight` |
-| Vision | separate `mmproj-Qwen3.8-27B-…-BF16.gguf` exists; optional, not in scope for core support |
+| Vision | separate `mmproj-Qwen3.8-27B-…-BF16.gguf` exists; Phase 4 validated via existing `Images`/`Vision` mmproj path |
 | Chat template | stored in GGUF; differs substantially from Qwen4's template (see §3.2) |
 | cvec/control | no cvec/control tensors in target; llama.cpp `build_cvec` is adapter-only/no-op without a cvec adapter, so plain residual needs no cvec |
 
@@ -210,10 +210,10 @@ arena/activation overhead ≈ 0.3–0.5 GiB.
 3. **Phase 3 — GPU validation + tuning.** SSM state/logit parity across batch sizes
    (decode, batch-16/64/128/4096 prefill — `vh = 48` wave kernels first spot-check),
    KV-transfer round-trip, long context (≥128K) arena grouping, decode/prefill benchmarks.
-4. **Phase 4 — Optional features.** MTP block 64 as a native 1-token drafter (full-attn +
-   dense FFN + `eh_proj` — all machinery exists); vision via existing mmproj GGUF;
-   generalized verifier/speculative decoding. Account for upstream `crop_last`/MTP cropping
-   semantics here.
+4. **Phase 4 — Optional features (completed).** MTP block 64 as a native 1-token drafter
+   (full-attn + dense FFN + `eh_proj`), vision via existing mmproj GGUF, generalized
+   speculative decoding, and upstream `crop_last`/MTP cropping semantics. Validated on
+   Strix Halo (see §8).
 5. **Phase 5 — Deferred quantization / XTX fit.** Requant recipe: big Q8_0 → Q4_K/IQ4_XS,
    BF16 `attn_q/k/v` + `output.weight` → Q8_0, norms F32 (`llama-quantize` on stock file).
    Tune Qwen35 prefill-batch heuristics; Qwen4 heuristics won't fire for qwen35.
@@ -312,12 +312,58 @@ prefill 311 tokens:
 Chat logs also showed 53-token prefill at ~75 tok/s and decode at ~7.15 tok/s; a 352-token
 prompt prefill ran at 136.38 tok/s. Decode is bandwidth-bound by the 256-bit bus.
 
-## 8. Deferred Phase 4/5 work
+## 8. Phase 4 validation (Strix Halo)
 
-- **Phase 4 (optional):** MTP block 64 as a native 1-token drafter (full-attention + dense
-  FFN + `eh_proj`), vision via the existing mmproj GGUF, generalized speculative decoding,
-  and upstream `crop_last`/MTP cropping semantics.
+**MTP native drafter.** Implemented `MtpGraph`, `MtpPrefillGraph`, `MtpDecodeGraph`, and
+`MtpDrafter` using block 64 weights, concat op 46, full attention KV cache, dense FFN,
+`eh_proj`, `enorm`/`hnorm`, `shared_head_norm`, and shared `output.weight`. Draft KV rows
+are transferred from the draft prefill graph to the draft decode graph by position; draft
+proposals chain the MTP hidden state (`h_nextn`) for each next token.
+
+**MTP greedy parity.** Compared Citron MTP against ordinary Citron and llama.cpp MTP
+(`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0
+--spec-draft-sampling greedy --temp 0 --top-k 1 --seed 1`, reasoning off). Outputs matched
+for prompts of 13, 20, 170, and 620 tokens (620-token prompt exercised verifier batch 512
+and draft prefill tails):
+
+| Prompt tokens | Output | MTP acceptance (width 4) |
+|---|---|---|
+| 13 | `Hello! How can I help you today` | 9/9 accepted, 3 rounds |
+| 20 | `**Matrix multiplication** is a fundamental operation in linear algebra used` | 6/15 accepted, 5 rounds |
+| 170 | `**Matrix multiplication** is a binary operation` | 5/9 accepted, 3 rounds |
+| 620 | `**Matrix multiplication** is a binary operation` | 5/9 accepted, 3 rounds |
+
+Widths 2, 4, and 8 matched ordinary Citron on the 30-token prompt; acceptance was 4/6
+(width 2), 5/12 (width 4), and 5/28 (width 8). Capacity-edge fallback (`pos+width >
+capacity`) switched to scalar decode and matched the ordinary prefix. Prompt-cache reuse
+with MTP restored the draft checkpoint and reproduced the same greedy output
+(`cached_tokens=29` on reuse).
+
+**Vision via mmproj.** Loaded
+`mmproj-Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-BF16.gguf` (887.99 MiB, Qwen3VL
+projector) and encoded a test PNG (2079 image tokens). Citron greedy generation over the
+2099-token multimodal prompt produced `This image illustrates **two different ways to
+compute a matrix product`; MTP+vision matched the ordinary token IDs exactly. Server
+`modalities.vision` reports true when `--mmproj` is configured; `server_test` passes.
+
+**Crop_last / MTP cropping semantics.** Ordinary Qwen35 prompt graphs keep the last trunk
+layer's cache-only prompt path (KV writes only) and normalize the head input with
+`output_norm`. MTP target graphs normalize the last trunk layer output to `h_nextn` rows
+for all prompt/verification rows and skip the head normalization; verifier graphs expose
+`hidden_rows(width)` for widths > 1. Draft graphs normalize `h_nextn` with
+`shared_head_norm` and use shared `output.weight`. Tests cover ordinary cache-only cropping,
+MTP last-layer normalization, MTP verifier hidden rows, MTP block `h_nextn` output, and
+generic speculative decoding.
+
+**Tests.** `rake test` passes: 28 Qwen35 runs / 290 assertions, 8 PromptCache runs / 77
+assertions, 5 speculative runs / 32 assertions, 15 server runs / 139 assertions, plus the
+existing sampling/native/workspace suites.
+
+## 9. Deferred Phase 5 work
+
 - **Phase 5 (deferred quantization / XTX fit):** RX 7900 XTX cannot hold the stock file;
   requantize Q8_0 big weights to Q4_K/IQ4_XS, BF16 `attn_q/k/v` + `output.weight` to Q8_0,
   keep norms F32, and tune Qwen35 prefill-batch heuristics. Stock file remains all-resident
   on Strix Halo even at 256K context, so quantization is deferred for the primary target.
+  MTP adds block 64 weights plus shared head loading on the draft decode graph; on XTX this
+  would also need requantization/weight sharing before MTP fits.
