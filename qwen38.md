@@ -477,8 +477,9 @@ Implemented and validated the remaining optimization candidates:
   stability and parity with the llama.cpp comparison because width 5/6 gains are marginal
   and prompt-dependent.
 - **Profiling instrumentation.** The temporary `Graph.run` `profile_decode` patch was
-  reverted; GPU timestamps still return zero on Strix Halo, so optimization attribution uses
-  CPU batch timings and schedule counts rather than per-kernel timings.
+  reverted. With `CITRON_PROFILE_PROMPT=full`, prompt mode-1 kernel timestamps are nonzero
+  on Strix Halo; tail modes are not profiled because `recording_mode != profile_mode`, so
+  tail attribution uses CPU batch timings and isolated kernel benchmarks.
 
 **Tests.** `rake test` passes: 28 Qwen35 runs / 296 assertions, 9 PromptCache runs / 79
 assertions, 5 speculative runs / 32 assertions, 15 server runs / 139 assertions, 5 sampling
@@ -487,3 +488,68 @@ that greedy MTP binds `candidates: 1` to both verifier and drafter; updated Qwen
 expectations for tail modes, dense WMMA 256, and SSM gate fusion. Final GPU validation logs
 cover parity, state parity, verify-prefix parity, dense WMMA 256 byte equality, and clean
 MTP benchmarks.
+
+### 11.1 Prompt-eval follow-up (Strix Halo)
+
+Follow-up optimization pass focused on the remaining prompt-eval gap:
+
+- **Fused dense WMMA 128-token variant.** `shaders/qwen4_dense_wmma.comp` gained
+  `FUSED_SECOND`: a second weight tile (`b2_tile`), doubled accumulator panels, and fused
+  `silu(gate)*up` output. `build/qwen4_dense_wmma_fused128.spv` is compiled with
+  `TOKEN_TILE=128`, `TOKEN_PANELS=4`, `ROW_TILE=128`, `FUSED_SECOND`; `Qwen4#schedule_projection`
+  selects it for FFN gate+up when batch ≥ 256, batch % 128 == 0, both formats are Q8_0, and
+  the second weight is nonzero. Isolated gate+up medians: batch 256 6.541 vs tile_prompt
+  fused 9.475 ms; batch 512 8.557 vs 16.269 ms; batch 768 11.783 vs 26.665 ms. Isolated
+  output relative L2 vs tile_prompt fused was ~0.0005.
+- **Half-planes prompt 32-token, two-channel variant.** `shaders/qwen4_half_planes_prompt.comp`
+  parameterizes `CHANNELS`; `build/qwen4_half_planes_prompt32.spv` is compiled with
+  `TOKENS=32`, `DIRECT_SUMS`, `CHANNELS=2`, and scheduled with grid `rows/8` for aligned
+  batches. Output is byte-for-byte equal to the four-channel variant. Isolated attn_q
+  medians including transpose: batch 64 2.95 vs 3.45 ms; batch 128 4.06 vs 5.60 ms; batch
+  512 14.75 vs 18.42 ms; batch 768 20.5 vs 25.75 ms.
+- **Half-planes WMMA for BF16 projections.** Added `shaders/qwen4_half_planes_wmma.comp`:
+  it reads the original row-major FP32 input, converts pairs to FP16, loads the F16-plane
+  weights directly into the WMMA tile, and eliminates the `qwen4_transpose_input` dispatches.
+  `build/qwen4_half_planes_wmma128.spv` (`TOKEN_TILE=128`, `TOKEN_PANELS=4`, `ROW_TILE=128`)
+  and `build/qwen4_half_planes_wmma256.spv` (`TOKEN_TILE=256`, `TOKEN_PANELS=8`, `ROW_TILE=128`)
+  plus workspace variants are compiled and loaded as matrix kernels. Selection: batch ≥ 2048
+  with batch % 256 == 0 uses WMMA 256; batch ≥ 512 with batch % 128 == 0 uses WMMA 128;
+  batch 256 with batch % 256 == 0 uses WMMA 256; batch 64/128 keep half-planes prompt 32;
+  batch 32 keeps tile_prompt F16 planes. Isolated attn_q medians: batch 512 WMMA 128 6.31 ms
+  vs half-planes 32 (with transpose) 14.75 ms; batch 768 7.79 vs 20.5 ms; batch 256 WMMA
+  256 4.15 ms vs half-planes 32 7.59 ms; batch 4096 WMMA 256 64.34 ms.
+- **Correctness and parity.** WMMA BF16 introduces FP16 input rounding: isolated relative
+  L2 vs half-planes prompt 32 was ~0.000445. Full-model parity remained top-1 stable at 9419
+  for batches 8/16/32/64/128/768/4096; short-prompt relative L2 was 0.0559/0.0624/0.0408/
+  0.0339/0.0288/0.0474. Long-prompt parity (912 tokens) batch 512/768 relative L2 was
+  0.0517/0.0545 vs non-WMMA baseline 0.0483/0.0479, with top-20 overlap 18/20 vs 20/20;
+  batch 4096 long-prompt (1272 tokens) relative L2 0.0544, top-20 overlap 19/20. State
+  parity batch 4096 max relative L2 0.1249, mean 0.0249; verify-prefix parity row bytes
+  equal and logit relative L2 0. Greedy outputs remained identical.
+- **Prompt-eval profile and benchmark.** Batch-512 verifier profile total kernel time fell
+  from 2280.356 ms (pre-pass) to 1459.998 ms (first pass), 1378.468 ms (half-planes 32), and
+  1225.854 ms (WMMA BF16). Final batch-512 breakdown: fused WMMA 128 514.230 ms, dense WMMA
+  256 476.791 ms, half-planes WMMA 128 101.924 ms, delta wave 46.907 ms, prepare prompt
+  22.824 ms, remaining ops ~65 ms. Ordinary batch-768 prefill timing for the 620-token prompt
+  fell from 3.0275 s (pre-pass) to 2.3106 s (first pass), 2.2643 s (half-planes 32), and
+  2.1226 s (WMMA BF16); medium 170-token prefill was 1.0069 s. Ordinary Citron prompt eval
+  improved from 136.5/173.2 t/s (170/620 tokens) to 148.3/273.3 t/s; MTP prompt eval improved
+  from 145.5/191.2 t/s to 157.4/293.5 t/s. Decode remained ~7.16 t/s ordinary and MTP
+  sustained generation ~14.4–15.4 t/s, with greedy outputs unchanged.
+- **Remaining blocker.** Citron still trails llama.cpp prompt eval (ordinary 148.3 vs 190.9
+  t/s at 170 tokens and 273.3 vs 337.9 t/s at 620 tokens; MTP 157.4 vs 220.2 and 293.5 vs
+  356.4 t/s). Wide batch-512 Citron kernels are already competitive (512 tokens ~1.22 s vs
+  llama.cpp ~1.28 s for its wide batch), so the residual gap is the tail processing: llama.cpp
+  HIP MMQ/MFMA handles a single arbitrary-width tail batch (e.g. 108 tokens) with amortized
+  weight reads, while Citron's fixed supported batch widths split the remainder into narrow
+  tile_prompt tails (64+32+8+2) that reread weights every 8 tokens. Partial WMMA tail
+  experiments (fused/dense WMMA 32/64, dense WMMA 32/64, tile_prompt 16 partial, fused WMMA
+  256) were slower than tile_prompt, and RADV cooperative-matrix FP32 input crashed at
+  pipeline creation, so a full-precision arbitrary-width BF16 tail kernel is not available.
+  Matching llama.cpp would require a new arbitrary-width tail kernel (or HIP backend), not
+  further tuning of the aligned wide kernels.
+- **Tests.** Full `rake test` passes: 30 Qwen35 runs / 320 assertions, 9 PromptCache runs /
+  79 assertions, 5 speculative runs / 32 assertions, 15 server runs / 139 assertions, 5
+  sampling runs / 48 assertions, plus native/looped/phase/workspace suites. Added Qwen35
+  expectations for fused WMMA 128 and half-planes WMMA 128/256; updated half-planes prompt
+  32 grid expectations.
