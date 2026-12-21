@@ -643,6 +643,13 @@ module Citron
           return
         end
         rows = weight_rows(args[4]) || args[9]
+        if @batch >= 256 && (@batch%128).zero? &&
+           (first & 255) == TILES.fetch('Q8_0').first &&
+           (second & 255) == TILES.fetch('Q8_0').first && args[5].nonzero? &&
+           rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
+          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma_fused128'),args.pack('L16'),rows/128,@batch/128]
+          return
+        end
         if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
           if @batch >= 256 && (@batch%256).zero?
@@ -658,12 +665,28 @@ module Citron
           @prompt_dispatches << [tile, args.pack('L16'), args[9]/128, @batch/128]
           return
         end
+        if first == HALF_PLANES && second.zero?
+          if @batch >= 2048 && (@batch%256).zero?
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma256'),args.pack('L16'),args[9]/128,@batch/256]
+            return
+          elsif @batch >= 512 && (@batch%128).zero?
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma128'),args.pack('L16'),args[9]/128,@batch/128]
+            return
+          elsif @batch >= 256 && (@batch%256).zero?
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma256'),args.pack('L16'),args[9]/128,@batch/256]
+            return
+          end
+        end
         if @batch >= 64 && first == HALF_PLANES && second.zero?
           transpose = prompt_kernel('qwen4_transpose_input')
           address = [args[0]].pack('L').ljust(64,"\0")
           grid = @batch*args[3]/1024
           @prompt_dispatches << [transpose,address,grid,1]
-          @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/16,@batch/8]
+          if (@batch%32).zero?
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt32'),args.pack('L16'),args[9]/8,@batch/32]
+          else
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/16,@batch/8]
+          end
           @prompt_dispatches << [transpose,address,grid,1]
           return
         end

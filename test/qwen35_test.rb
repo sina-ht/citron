@@ -171,6 +171,7 @@ class Qwen35Test < Minitest::Test
     dispatches = graph.instance_variable_get(:@prompt_dispatches)
     labels = prompt_labels(graph)
     assert_includes labels, 'qwen4_dense_wmma256'
+    assert_includes labels, 'qwen4_dense_wmma_fused128'
     assert_includes labels, 'qwen4_projection_prompt'
     assert_includes labels, 'qwen4_delta_wave'
     assert_includes labels, 'qwen35_ssm_gate_q8'
@@ -178,6 +179,13 @@ class Qwen35Test < Minitest::Test
     refute_includes labels, 'qwen4_ssm_gate_q8'
     refute_includes labels, 'qwen4_recurrent_pack'
     refute_includes labels, 'qwen35_delta_input'
+
+    fused = dispatches.select { |op| labels[dispatches.index(op)] == 'qwen4_dense_wmma_fused128' }
+    assert_equal 1, fused.size
+    assert_equal 136, fused.first[2]
+    assert_equal 6, fused.first[3]
+    words = prompt_words(fused.first)
+    assert_equal [5120, 17408], [words[3], words[9]]
 
     dense = dispatches.select { |op| labels[dispatches.index(op)] == 'qwen4_dense_wmma256' }
     dense_5120 = dense.select { |op| prompt_words(op)[3] == 5120 }
@@ -199,6 +207,41 @@ class Qwen35Test < Minitest::Test
     assert_equal 1, wave.first[3]
     words = prompt_words(wave.first)
     assert_equal [16, 48, 768], words[4, 3]
+  end
+
+  def test_full_attention_half_planes_prompt32_for_aligned_batch
+    graph = Citron::Qwen35.new(fake_model, [3], 8192, batch: 64, checkpoints: false)
+    labels = prompt_labels(graph)
+    assert_equal 3, labels.count('qwen4_half_planes_prompt32')
+    assert_equal 6, labels.count('qwen4_transpose_input')
+    refute_includes labels, 'qwen4_half_planes_prompt'
+    dispatches = graph.instance_variable_get(:@prompt_dispatches)
+    planes = dispatches.select { |op| labels[dispatches.index(op)] == 'qwen4_half_planes_prompt32' }
+    assert_equal [1536, 128, 128], planes.map { |op| op[2] }
+    assert_equal [2, 2, 2], planes.map { |op| op[3] }
+    assert_equal [12288, 1024, 1024], planes.map { |op| prompt_words(op)[9] }
+  end
+
+  def test_full_attention_half_planes_wmma_for_wide_batches
+    graph = Citron::Qwen35.new(fake_model, [3], 8192, batch: 768, checkpoints: false)
+    labels = prompt_labels(graph)
+    assert_equal 3, labels.count('qwen4_half_planes_wmma128')
+    refute_includes labels, 'qwen4_half_planes_prompt32'
+    refute_includes labels, 'qwen4_transpose_input'
+    dispatches = graph.instance_variable_get(:@prompt_dispatches)
+    planes = dispatches.select { |op| labels[dispatches.index(op)] == 'qwen4_half_planes_wmma128' }
+    assert_equal [96, 8, 8], planes.map { |op| op[2] }
+    assert_equal [6, 6, 6], planes.map { |op| op[3] }
+    assert_equal [12288, 1024, 1024], planes.map { |op| prompt_words(op)[9] }
+
+    graph256 = Citron::Qwen35.new(fake_model, [3], 8192, batch: 256, checkpoints: false)
+    labels256 = prompt_labels(graph256)
+    assert_equal 3, labels256.count('qwen4_half_planes_wmma256')
+    planes256 = graph256.instance_variable_get(:@prompt_dispatches).select do |op|
+      labels256[graph256.instance_variable_get(:@prompt_dispatches).index(op)] == 'qwen4_half_planes_wmma256'
+    end
+    assert_equal [96, 8, 8], planes256.map { |op| op[2] }
+    assert_equal [1, 1, 1], planes256.map { |op| op[3] }
   end
 
   def test_full_attention_uses_base_cache_and_matrix_prompt_path

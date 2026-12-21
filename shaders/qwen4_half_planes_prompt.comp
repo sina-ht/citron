@@ -5,8 +5,12 @@ layout(local_size_x=128) in;
 #include "prompt_operands.glsl"
 #include "private_words.glsl"
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+#ifndef CHANNELS
 #define CHANNELS 4
+#endif
+#ifndef TOKENS
 #define TOKENS 8
+#endif
 
 // Each lane consumes the same pair of columns from a different block.
 void main() {
@@ -15,6 +19,20 @@ void main() {
     float sums[CHANNELS][TOKENS];
     [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) sums[r][t]=0.0;
     for(uint base=0;base<blocks;base+=32) {
+#ifdef DIRECT_SUMS
+        for(uint j=0;j<16;j++) {
+            vec2 weight[CHANNELS];
+            [[unroll]] for(uint r=0;r<CHANNELS;r++) {
+                uint at=p.a+((row+4*r)*blocks+base)*16+j*32+lane;
+                weight[r]=unpackHalf2x16(private_words[at]);
+            }
+            [[unroll]] for(uint t=0;t<TOKENS;t++) {
+                uint at=((first+t)*blocks+base)*32+2*j*32+lane;
+                vec2 x=uintBitsToFloat(uvec2(OPERAND_WORD(0,p.x,at),OPERAND_WORD(0,p.x,at+32)));
+                [[unroll]] for(uint r=0;r<CHANNELS;r++) sums[r][t]+=dot(weight[r],x);
+            }
+        }
+#else
         float part[CHANNELS][TOKENS];
         [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) part[r][t]=0.0;
         for(uint j=0;j<16;j++) {
@@ -30,6 +48,7 @@ void main() {
             }
         }
         [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) sums[r][t]+=part[r][t];
+#endif
     }
     [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) {
         float v=subgroupClusteredAdd(sums[r][t],32);
