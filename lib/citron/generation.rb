@@ -268,7 +268,7 @@ module Citron
       Qwen4Verifier.open(model, capacity, gpu_index: gpu_index, langfix: langfix, candidates: candidates, sampling: sampling,
                          taps: [], looped: looped, batch: batch, device_features: false, prompt_tokens: ids.size-1, mtp: true) do |v|
         drafter = MtpDrafter.new(model, capacity, batch, ids.size-1, gpu_index: gpu_index, lifetime: lifetime,
-                                 width: width, parent: v.parent_context)
+                                 width: width, parent: v.parent_context, candidates: candidates)
         warn "#{v.device}, MTP width #{width}"
         start = clock
         v.prefill(ids[0...-1]) do |pos, n|

@@ -130,7 +130,7 @@ module Citron
           @target = target
           target.images = @images if @images
           @drafter = MtpDrafter.new(@model,@capacity,batch,prompt_tokens,gpu_index:@gpu_index,lifetime:@lifetime,
-                                    width:@mtp_width,images:@images,parent:target.parent_context)
+                                    width:@mtp_width,images:@images,parent:target.parent_context,candidates:candidates)
         end
       else
         draft = DraftGraph.new(@draft,8,target:@model) if @draft

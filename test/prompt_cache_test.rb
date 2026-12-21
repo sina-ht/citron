@@ -164,6 +164,28 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  def test_mtp_greedy_binds_single_candidate
+    cache = Citron::PromptCache.new(nil,nil,32768,mtp:true,mtp_width:4)
+    draft = MtpDraft.new
+    open_kwargs = draft_kwargs = nil
+    open = ->(*, **kw, &ready) { open_kwargs = kw; ready.call(Target.new) }
+    decode = ->(_v,_drafter,_vocab,anchor,_limit,_capacity,_width,_sampling,_rng,_draft_rng,_confidence,_adaptive, &blk) do
+      blk.call(anchor)
+    end
+    sampling = Citron::Sampling.new(temperature:0, top_k:1)
+    Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::MtpDrafter.stub(:new, ->(*, **kw) { draft_kwargs = kw; draft }) do
+        Citron::Speculative.stub(:decode, decode) do
+          cache.generate([1,2,3,4,5], 1, sampling:sampling, seed:1, reuse:true, key:nil) { |_| }
+          assert_equal 1, open_kwargs[:candidates]
+          assert_equal 1, draft_kwargs[:candidates]
+        end
+      end
+    end
+  ensure
+    cache.close
+  end
+
   def test_mtp_bind_prefills_draft_and_reuses_checkpoint
     cache = Citron::PromptCache.new(nil,nil,32768,mtp:true,mtp_width:4)
     draft = MtpDraft.new

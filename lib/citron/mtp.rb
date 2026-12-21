@@ -98,7 +98,7 @@ module Citron
   class MtpDrafter
     attr_reader :position
 
-    def initialize(model, capacity, batch, prompt_tokens, gpu_index: nil, lifetime: nil, width: 4, images: nil, parent: nil)
+    def initialize(model, capacity, batch, prompt_tokens, gpu_index: nil, lifetime: nil, width: 4, images: nil, parent: nil, candidates: 10)
       @model, @capacity, @batch, @width, @images, @lifetime = model, capacity, batch, width, images, lifetime
       @emb = model.metadata.fetch('qwen35.embedding_length')
       @prefill_graph = MtpPrefillGraph.new(model, [64], capacity, batch: batch, prompt_tokens: prompt_tokens,
@@ -106,7 +106,7 @@ module Citron
       @prefill_graph.run(resident: true, gpu_index: gpu_index, readback: false, lifetime: lifetime, parent: parent) do |ctx, arena, _|
         @prefill_ctx, @prefill_arena = ctx, arena
       end
-      @decode_graph = MtpDecodeGraph.new(model, [64], capacity, batch: 1, logits: true, candidates: 10, checkpoints: false)
+      @decode_graph = MtpDecodeGraph.new(model, [64], capacity, batch: 1, logits: true, candidates: candidates, checkpoints: false)
       @decode_graph.run(resident: true, gpu_index: gpu_index, readback: true, lifetime: lifetime, parent: @prefill_ctx) do |ctx, arena, _|
         @decode_ctx, @decode_arena = ctx, arena
       end
