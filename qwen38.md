@@ -85,17 +85,17 @@ Hardware:
 | Override | Behavior |
 |---|---|
 | `meta(key)` | read `qwen35.#{key}` |
-| `build_layer(x, layer)` | `mixed = norm(x, 'attn_norm', @emb)`; `branch = full? attention : recurrent(mixed)`; `x = elementwise(4, branch, x, @emb)` (plain residual); `ffn_residual = x`; `normalized = norm(x, 'attn_post_norm', @emb)`; `hidden = fused_projection(normalized, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))`; `ffn = matrix('ffn_down', hidden)`; `output = elementwise(4, ffn, x, @emb)`; return output. No PLE/hyperconnection/cvec. Mirrors `qwen35.cpp` block graph exactly. |
+| `build_layer(x, layer)` | `mixed = norm(x, 'attn_norm', @emb)`; `branch = full? attention(mixed, residual: x) : recurrent(mixed, residual: x)`; `x = branch`; `normalized = norm(x, 'post_attention_norm', @emb)`; `hidden = fused_projection(normalized, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))`; `output = matrix('ffn_down', hidden, residual: x)`; return output. Residuals are fused into the attention/recurrent and FFN-down projections instead of separate op-4 dispatches. No PLE/hyperconnection/cvec. Mirrors `qwen35.cpp` block graph exactly. |
 | layer type | full attention when `(layer + 1) % meta('full_attention_interval') == 0`; qwen35 has no `attention.recurrent_layers` key |
 | `attention_selection(x)` | return base behavior `[0, @position, @capacity]` (Qwen4's version dereferences indexer metadata that does not exist in qwen35) |
 | `write_attention_cache(vec, blocks, dim)` | implement base cache layout directly (`reserve(@capacity * blocks * 9)`, `@kv_layout << [cache, blocks*9, 1]`, op 6). Do **not** call `super`: `super` resolves to Qwen4's override, which unconditionally dereferences `attention.indexer.top_k`. |
-| `recurrent(x)` | near-copy of Qwen4's, with four changes: **(a)** `qkvz` = two projections into one shared arena buffer — `attn_qkv` (10240) at offset 0 + `attn_gate` (6144) at offset 10240 — so conv op 1, conv state, and delta kernels see the fused `[qkv \| z]` layout; **(b)** `ssm_beta` / `ssm_alpha` as two separate 48-wide projections — op 2 and delta kernels take alpha/beta as independent pointers, so no merging needed; **(c)** gated output via **op 3 (silu)** instead of op 24 (sigmoid); **(d)** disable Qwen4's fused sigmoid gate paths: do not build the `qwen4_ssm_gate_q8` row unit, do not populate `@recurrent_pack` / `@recurrent_gated`, so Qwen4 `prompt_op` fusion stays inert. Generic op-3 path is correct; optionally add silu-gate variants later for prefill speed. Reuse `row_unit` optimized decode path (`qwen4_delta_scalar`) unchanged; verification rows use dedicated `qwen35_delta_input` / `qwen35_verify_delta` and commit uses `qwen35_delta_commit`, matching scalar delta arithmetic. |
+| `recurrent(x, residual: 0)` | near-copy of Qwen4's, with four changes: **(a)** `qkvz` = two projections into one shared arena buffer — `attn_qkv` (10240) at offset 0 + `attn_gate` (6144) at offset 10240 — so conv op 1, conv state, and delta kernels see the fused `[qkv \| z]` layout; **(b)** `ssm_beta` / `ssm_alpha` as two separate 48-wide projections — op 2 and delta kernels take alpha/beta as independent pointers, so no merging needed; **(c)** gated output via **op 3 (silu)** instead of op 24 (sigmoid); **(d)** disable Qwen4's fused sigmoid gate paths (`qwen4_ssm_gate_q8`, `qwen4_recurrent_pack`, `@recurrent_pack`, `@recurrent_gated`). Instead, `qwen35_ssm_gate_q8` fuses RMS norm + silu gate + Q8 packing for decode row_unit, verification rows, and short prefill tails; prompt rows batch ≥ 64 use `prompt_op` fusion. `matrix('ssm_out', gated, residual: residual)` fuses the residual. Reuse `row_unit` optimized decode path (`qwen4_delta_scalar`) unchanged; verification rows use dedicated `qwen35_delta_input` / `qwen35_verify_delta` and commit uses `qwen35_delta_commit`, matching scalar delta arithmetic. |
 | `prepare_prompt_workspace` | override Qwen4's expert-metadata version: no `expert_count`/`expert_used_count`/expert order; allocate `@delta_coefficients` with stride `4 * meta('ssm.time_step_rank')` (192 words/token). Critical because Qwen4's version fetches `qwen4exp.expert_*` and would fail on qwen35. |
 | `input_width` | `@emb` (no `× streams`) |
 | `streams` | no hyperconnection streams (override/avoid Qwen4 `meta('hyper_connection.count')`) |
 | `extra_inputs` | no PLE input; rope input + optional penalty/reasoning inputs as supported |
 | `head_input` / output | `norm(x, 'output_norm', @emb)` then `matrix('output', …)` (Qwen4's `output_hc` mix does not exist here) |
-| `prefill_batch` | Qwen35-specific conservative default/fallback; Qwen4's heuristics hardcode Qwen4 metadata and won't fire for qwen35. Tune later. |
+| `prefill_batch` | Stock Q8_K_P (`general.file_type == 7`) with tokens ≥ 64 returns 768 for ordinary prefill and 512 for verifier prefill; requantized files keep 32 for tokens < 4096, then 768/512. Rejects `--looped`. |
 | prompt-cache last layer | last trunk layer 63 is full attention. Implement cache-only prompt handling analogous to Qwen4's `@cache_only_prompt`: keep K/V projections + K rope + op 6 KV cache writes, skip Q projection/q rope, attention tile/merge, `attn_output`, post-attention norm, and FFN. Ensure it applies across prompt widths/tails. Mirror reference cropping semantics; see `crop_last`/MTP note below. |
 
 Small enabler: `fused_projection` needs an optional `dest:`/offset (or a thin
@@ -216,13 +216,13 @@ arena/activation overhead ≈ 0.3–0.5 GiB.
    Strix Halo (see §8).
 5. **Phase 5 — Deferred quantization / XTX fit.** Requant recipe: big Q8_0 → Q4_K/IQ4_XS,
    BF16 `attn_q/k/v` + `output.weight` → Q8_0, norms F32 (`llama-quantize` on stock file).
-   Tune Qwen35 prefill-batch heuristics; Qwen4 heuristics won't fire for qwen35.
+   Tune Qwen35 prefill-batch heuristics for requantized files; stock-file heuristics are tuned (768/512).
 
 ## 6. Risks / open questions
 
-- **GDN silu gate in batch prefill** — generic op-3 path is used until a fused silu-gate+pack
-  prompt kernel exists; disable Qwen4's sigmoid fusion paths (`qwen4_ssm_gate_q8`,
-  `qwen4_recurrent_pack`, `@recurrent_pack`, `@recurrent_gated`). Prefill-only, minor.
+- **GDN silu gate in batch prefill** — resolved in the optimization pass: `qwen35_ssm_gate_q8`
+  fuses RMS norm + silu gate + Q8 packing while Qwen4's sigmoid fusion paths remain disabled
+  (`qwen4_ssm_gate_q8`, `qwen4_recurrent_pack`, `@recurrent_pack`, `@recurrent_gated`).
 - **Batch ≥ 128 SSM wave kernels** — parameterized by push constants, but `vh = 48` is new
   to them; spot-check with long prompts (phase 3, first item).
 - **32-bit storage-buffer limit on RADV** — handled by existing arena group splitting; a
@@ -363,7 +363,7 @@ existing sampling/native/workspace suites.
 
 - **Phase 5 (deferred quantization / XTX fit):** RX 7900 XTX cannot hold the stock file;
   requantize Q8_0 big weights to Q4_K/IQ4_XS, BF16 `attn_q/k/v` + `output.weight` to Q8_0,
-  keep norms F32, and tune Qwen35 prefill-batch heuristics. Stock file remains all-resident
+  keep norms F32, and tune Qwen35 prefill-batch heuristics for requantized files. Stock file remains all-resident
   on Strix Halo even at 256K context, so quantization is deferred for the primary target.
   MTP adds block 64 weights plus shared head loading on the draft decode graph; on XTX this
   would also need requantization/weight sharing before MTP fits.
@@ -432,3 +432,58 @@ is ~1.27–1.72x faster for 12-token runs and ~1.27–1.36x faster for 64-token 
 20-token prompt llama.cpp prompt eval is ~1.4x faster and generation is similar. Citron MTP
 is correct and improves decode throughput, but it does not yet match llama.cpp MTP's
 throughput on this hardware.
+
+## 11. Optimization pass (Strix Halo)
+
+Implemented and validated the remaining optimization candidates:
+
+- **Tail-mode coverage.** `Qwen4PromptGraph.tail_modes` batch 768 fixed tails now include
+  widths 512 and 4 (`[[512,28],[128,20],[64,25],[32,14],[16,27],[8,21],[4,29],[2,26]]`);
+  generic tails include a 64-token mode (`[64,30]`); `EXTRA_COMMANDS` raised to 30 to cover
+  modes 2..31. This avoids repeated narrow tail batches for long prompts. Prefill timing on
+  the 620-token prompt improved from 3.2278 s to 3.0275 s (6.2%); the 170-token prompt was
+  essentially unchanged (1.002 s -> 0.9987 s). Medium/long prompt batch timings remain
+  dominated by the wide 512-token batch.
+- **Dense WMMA 256-token variant.** `shaders/qwen4_dense_wmma.comp` now parameterizes
+  `ROW_TILE`/`TOKEN_TILE`/`TOKEN_PANELS`; `build/qwen4_dense_wmma256.spv` and its workspace
+  variant are compiled (`TOKEN_TILE=256`, `TOKEN_PANELS=8`). `Qwen4#schedule_projection`
+  selects it for batch ≥ 256 and batch % 256 == 0, with `Graph.run` loading it as a matrix
+  kernel. Byte-for-byte correctness matched `dense_wmma` for batches 256/512/768. Kernel
+  medians: batch 256 0.921 -> 0.711 ms, batch 512 2.547 -> 1.258 ms, batch 768 2.666 ->
+  2.220 ms.
+- **Residual fusion.** Qwen35 attention/recurrent projections and FFN-down accept a
+  `residual:` operand; `Graph.matrix`/`attention` and Qwen4 overrides propagate it, and
+  Qwen35 `build_layer` uses it instead of separate op-4 residual dispatches. Parity with
+  fusion enabled passed across all tested batch sizes.
+- **Qwen35 SSM gate fusion.** Added `shaders/qwen35_ssm_gate_q8.comp`, compiled plain and
+  workspace variants, and integrated it into Qwen35 `recurrent` row units and `prompt_op`
+  fusion. It computes RMS norm of the core, silu(z) gate, and Q8 packing in one kernel,
+  matching generic op 0/op 3/op 2 arithmetic. Final parity: batches 8/16/32/64/128/768/4096
+  all top-1 9419; relative L2 0.0559/0.0624/0.0536/0.0408/0.0375/0.0408; state parity max
+  relative L2 0.1139–0.1327, mean 0.0236–0.0258; verify-prefix parity row bytes equal and
+  logit relative L2 0 for all tested prefixes. Full prompt graph fusion vs generic output
+  bytes equal.
+- **MTP greedy candidates=1.** Greedy sampling now binds `candidates: 1` to the verifier and
+  `MtpDrafter`; non-greedy sampling keeps `top_k`. Clean benchmark vs pre-optimization
+  baseline: 12-token prompt eval/gen 13 tokens 30.1/14.1 t/s vs 29.5/13.9; 20 tokens
+  34.9/11.8 vs 34.5/11.5; 170 tokens 145.5/11.8 vs 144.4/11.3; 620 tokens 191.2/11.5 vs
+  190.0/8.65. 64-token sustained: 170 tokens 145/15.1 t/s vs 144/13.8; 620 tokens
+  192/15.0 vs 180.6/13.75. Per-round draft/verify/commit costs fell (verify ~142–145 ms vs
+  ~145–205 ms; commit ~1.5–3.5 ms vs ~3–4 ms). Greedy outputs remained identical.
+- **MTP width/adaptive tuning.** Widths 2/3/4/5/6/8 tested on 64-token medium and long
+  prompts. Medium medians: width 2 11.55, width 3 14.36, width 4 14.89, width 5 15.03,
+  width 6 13.55, width 8 12.27 t/s. Long medians: width 4 14.62, width 5 14.30, width 6
+  15.49 t/s. Adaptive window already adjusts greedy widths; default width 4 was kept for
+  stability and parity with the llama.cpp comparison because width 5/6 gains are marginal
+  and prompt-dependent.
+- **Profiling instrumentation.** The temporary `Graph.run` `profile_decode` patch was
+  reverted; GPU timestamps still return zero on Strix Halo, so optimization attribution uses
+  CPU batch timings and schedule counts rather than per-kernel timings.
+
+**Tests.** `rake test` passes: 28 Qwen35 runs / 296 assertions, 9 PromptCache runs / 79
+assertions, 5 speculative runs / 32 assertions, 15 server runs / 139 assertions, 5 sampling
+runs / 48 assertions, plus native/looped/phase/workspace suites. Added a PromptCache test
+that greedy MTP binds `candidates: 1` to both verifier and drafter; updated Qwen35
+expectations for tail modes, dense WMMA 256, and SSM gate fusion. Final GPU validation logs
+cover parity, state parity, verify-prefix parity, dense WMMA 256 byte equality, and clean
+MTP benchmarks.
