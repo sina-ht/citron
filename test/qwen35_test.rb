@@ -1,6 +1,8 @@
 require 'minitest/autorun'
 require 'tempfile'
 require_relative '../lib/citron/qwen35'
+require_relative '../lib/citron/mtp'
+require_relative '../lib/citron/prompt_cache'
 require_relative '../lib/citron/chat'
 require_relative '../lib/citron/sampling'
 
@@ -68,6 +70,22 @@ class Qwen35Test < Minitest::Test
     add_layer.call(0, false)
     add_layer.call(3, true)
     add_layer.call(63, true)
+    b = 'blk.64.'
+    add.call(b + 'attn_norm.weight', 'F32', [5120])
+    add.call(b + 'post_attention_norm.weight', 'F32', [5120])
+    add.call(b + 'attn_q.weight', 'BF16', [5120, 12288])
+    add.call(b + 'attn_k.weight', 'BF16', [5120, 1024])
+    add.call(b + 'attn_v.weight', 'BF16', [5120, 1024])
+    add.call(b + 'attn_output.weight', 'Q8_0', [6144, 5120])
+    add.call(b + 'attn_q_norm.weight', 'F32', [256])
+    add.call(b + 'attn_k_norm.weight', 'F32', [256])
+    add.call(b + 'ffn_gate.weight', 'Q8_0', [5120, 17408])
+    add.call(b + 'ffn_up.weight', 'Q8_0', [5120, 17408])
+    add.call(b + 'ffn_down.weight', 'Q8_0', [17408, 5120])
+    add.call(b + 'nextn.eh_proj.weight', 'BF16', [10240, 5120])
+    add.call(b + 'nextn.enorm.weight', 'F32', [5120])
+    add.call(b + 'nextn.hnorm.weight', 'F32', [5120])
+    add.call(b + 'nextn.shared_head_norm.weight', 'F32', [5120])
     add.call('output_norm.weight', 'F32', [5120])
     add.call('output.weight', 'BF16', [5120, 248320])
     FakeModel.new(meta, tensors, 'fake.gguf')
@@ -529,6 +547,116 @@ class Qwen35Test < Minitest::Test
     assert_equal "<|im_start|>system\n#{xhigh_instruction}<|im_end|>\n" \
                  "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n",
                  xhigh.format_prompt(no_system)
+  end
+
+  def test_qwen35_mtp_normalizes_last_trunk_layer_and_skips_cache_only_prompt
+    model = fake_model
+    graph = Citron::Qwen35PromptGraph.new(model, [63], 8192, batch: 32, prompt_tokens: 98,
+                                          prompt_cache_layer: 63, checkpoints: false, mtp: true)
+    assert graph.hidden_output
+    labels = generic_labels(graph, graph.instance_variable_get(:@dispatches))
+    assert_operator labels.count('op0'), :>=, 3
+    assert_includes labels, 'op4'
+    assert_includes labels, 'op6'
+    assert_includes labels, 'op13'
+    assert_equal graph.instance_variable_get(:@dispatches), graph.send(:prompt_operations)
+  end
+
+  def test_qwen35_ordinary_last_layer_crops_prompt_to_kv_and_head_normalizes
+    model = fake_model
+    prompt = Citron::Qwen35PromptGraph.new(model, [63], 8192, batch: 32, prompt_tokens: 98,
+                                           prompt_cache_layer: 63, checkpoints: false)
+    sequence = prompt.instance_variable_get(:@cache_only_prompt)
+    assert sequence
+    assert_equal sequence, prompt.send(:prompt_operations)
+    refute prompt.hidden_output
+    head = Citron::Qwen35.new(model, [], 8192, logits: true, greedy: false, candidates: 0, batch: 1)
+    labels = generic_labels(head, head.instance_variable_get(:@dispatches))
+    assert_equal ['op0', 'projection', 'projection'], labels
+  end
+
+  def test_qwen35_mtp_head_graph_uses_normalized_input_without_norm
+    model = fake_model
+    graph = Citron::Qwen35.new(model, [], 8192, logits: true, greedy: false, candidates: 0, batch: 1, mtp: true)
+    ops = graph.instance_variable_get(:@dispatches)
+    labels = generic_labels(graph, ops)
+    assert_equal ['projection', 'projection'], labels
+    assert_equal 248320, graph.output_size
+    projection = ops.find { |kernel, _, _| kernel >= Citron::Graph::KERNELS.size }
+    assert_equal graph.output, projection[2][2]
+  end
+
+  def test_qwen35_mtp_verifier_graph_normalizes_last_layer_and_outputs_hidden_rows
+    model = fake_model
+    graph = Citron::Qwen35VerifierGraph.new(model, [63], 8192, batch: 32, checkpoints: false, mtp: true)
+    assert graph.hidden_output
+    labels = generic_labels(graph, graph.instance_variable_get(:@dispatches))
+    assert_includes labels, 'op0'
+    assert_includes labels, 'op13'
+    calls = []
+    Citron::Compute.stub(:output, ->(_ctx, offset, bytes) { calls << [offset, bytes] }) do
+      graph.send(:record_aux_outputs, :ctx, 4)
+    end
+    assert_equal [[graph.output * 4, 4 * graph.emb * 4]], calls
+  end
+
+  def test_qwen35_mtp_block_graph_concatenates_normed_inputs_and_uses_shared_head
+    model = fake_model
+    graph = Citron::MtpGraph.new(model, [64], 8192, batch: 1, logits: true, candidates: 10, checkpoints: false)
+    ops = graph.instance_variable_get(:@dispatches)
+    labels = generic_labels(graph, ops)
+    assert_includes labels, 'op46'
+    assert_includes labels, 'op0'
+    assert_includes labels, 'op4'
+    assert_includes labels, 'op6'
+    assert_includes labels, 'op13'
+    assert_equal 20, graph.output_size
+    assert graph.h_nextn
+    ranges = graph.send(:extra_transfer_ranges)
+    assert_equal 1, ranges.size
+    assert_equal graph.h_nextn, ranges.first.first
+    assert_equal 5120, ranges.first.last
+    calls = []
+    Citron::Compute.stub(:output, ->(_ctx, offset, bytes) { calls << [offset, bytes] }) do
+      graph.send(:record_aux_outputs, :ctx, 1)
+    end
+    assert_equal [[graph.h_nextn * 4, graph.emb * 4]], calls
+    weights = graph.instance_variable_get(:@weights)
+    names = weights.values.map { |_,t,_| t.name }
+    assert_includes names, 'blk.64.nextn.eh_proj.weight'
+    assert_includes names, 'blk.64.nextn.hnorm.weight'
+    assert_includes names, 'blk.64.nextn.enorm.weight'
+    assert_includes names, 'blk.64.nextn.shared_head_norm.weight'
+    assert_includes names, 'output.weight'
+    assert graph.h_input
+  end
+
+  def test_qwen35_mtp_prefill_graph_keeps_kv_writes_and_has_short_tail_widths
+    model = fake_model
+    graph = Citron::MtpPrefillGraph.new(model, [64], 8192, batch: 512, prompt_tokens: 311,
+                                        prompt_cache_layer: 64, logits: false, checkpoints: false)
+    sequence = graph.instance_variable_get(:@cache_only_prompt)
+    assert sequence
+    labels = generic_labels(graph, sequence)
+    assert_equal 2, labels.count('op6')
+    assert_includes labels, 'op46'
+    refute_includes labels, 'op1'
+    refute_includes labels, 'op7'
+    refute_includes labels, 'op13'
+    tails = graph.instance_variable_get(:@tails)
+    widths = tails.values.map(&:first)
+    assert_includes widths, 1
+    assert_includes widths, 2
+    assert_includes widths, 8
+    assert_equal 9, tails.find { |_, entry| entry.first == 1 }&.first
+  end
+
+  def test_qwen35_mtp_validation_and_width
+    model = fake_model
+    assert_equal 1, Citron::ModelSupport.meta(model, 'nextn_predict_layers')
+    assert_raises(ArgumentError) { Citron::PromptCache.new(nil, nil, 32768, mtp: true, mtp_width: 9) }
+    assert_raises(ArgumentError) { Citron::PromptCache.new(nil, nil, 32768, mtp_width: 4) }
+    assert_raises(ArgumentError) { Citron::PromptCache.new(nil, nil, 32768, mtp: true, draft: 'x') }
   end
 
   def test_qwen35_generation_temperature_starts_after_think_newline

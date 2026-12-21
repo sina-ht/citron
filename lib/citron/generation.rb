@@ -1,13 +1,16 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'qwen35'
 require_relative 'dflash2'
+require_relative 'mtp'
+require_relative 'speculative'
 
 module Citron
   module Generation
     extend self
 
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
-            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
+            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil,
+            mtp: false, mtp_width: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       start = clock
       model = GGUF.new(path)
@@ -19,7 +22,8 @@ module Citron
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
       generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
                seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
-               dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
+               dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive,
+               mtp: mtp, mtp_width: mtp_width) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
         STDOUT.flush
       end
@@ -33,10 +37,19 @@ module Citron
 
     def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
-                 dflash2_adaptive: nil, start: clock, &emit)
+                 dflash2_adaptive: nil, mtp: false, mtp_width: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
+      end
+      if mtp
+        raise ArgumentError, '--mtp requires a qwen35 model' unless ModelSupport.qwen35?(model)
+        raise ArgumentError, '--mtp requires one nextn_predict_layers block' unless ModelSupport.meta(model,'nextn_predict_layers') == 1
+        raise ArgumentError, '--mtp and --draft cannot be combined' if draft
+        raise ArgumentError, '--mtp-width must be between 2 and 8' unless (mtp_width || 4).between?(2,8)
+        raise ArgumentError, 'MTP needs a prefill batch of at least 8' if prefill_batch && prefill_batch < 8
+      elsif mtp_width
+        raise ArgumentError, '--mtp-width requires --mtp'
       end
       sampling = sampling.for_generation(vocab, ids)
       width = dflash2_width || 8
@@ -50,10 +63,13 @@ module Citron
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
-      batch = prefill_batch || ModelSupport.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
+      verifier = !!draft || mtp
+      batch = prefill_batch || ModelSupport.prefill_batch(ids.size, model: model, capacity: capacity, verifier: verifier, looped: looped)
       looped = Weights.loop_adapter(looped) if looped
       raise ArgumentError, 'DFlash2 drafter is not supported for qwen35' if draft && ModelSupport.qwen35?(model)
-      if draft
+      if mtp
+        speculative_mtp(model, vocab, ids, limit, mtp_width || 4, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
+      elsif draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
       else
         ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
@@ -77,7 +93,7 @@ module Citron
       return yield(active) if active.size == groups.size
       graph = groups.fetch(active.size)
       previous = [active.last[1], active.last[0].output] unless active.empty?
-      graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: active.size+1 == groups.size) do |ctx, arena, device|
+      graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: active.size+1 == groups.size || graph.hidden_output) do |ctx, arena, device|
         warn device if active.empty?
         with_groups(groups, gpu_index, active + [[graph,ctx,arena]], &work)
       end
@@ -226,7 +242,7 @@ module Citron
           handle.inject(ids.size-1,1,defer:true)
           anchor = sampling.sample(first_row,rng)
           first = clock
-          rounds,emitted,proposed,accepted,elapsed = DFlash2.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive) { |id| yield id }
+          rounds,emitted,proposed,accepted,elapsed = Speculative.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive) { |id| yield id }
           secs = clock-first
           if times
             times.sort_by { |_,ms| -ms }.each { |name,ms| warn "prefill GPU %d tokens %-28s %.3f ms" % [timed_tokens,name,ms] }
@@ -243,6 +259,45 @@ module Citron
           end
         end
       end
+    end
+    def speculative_mtp(model, vocab, ids, limit, width, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
+      lifetime = Compute::Lifetime.new
+      rng, draft_rng = Random.new(seed), Random.new(seed ^ 0x85ebca6b)
+      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
+      adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : nil
+      Qwen4Verifier.open(model, capacity, gpu_index: gpu_index, langfix: langfix, candidates: candidates, sampling: sampling,
+                         taps: [], looped: looped, batch: batch, device_features: false, prompt_tokens: ids.size-1, mtp: true) do |v|
+        drafter = MtpDrafter.new(model, capacity, batch, ids.size-1, gpu_index: gpu_index, lifetime: lifetime,
+                                 width: width, parent: v.parent_context)
+        warn "#{v.device}, MTP width #{width}"
+        start = clock
+        v.prefill(ids[0...-1]) do |pos, n|
+          drafter.process_prefill_batch(pos, ids.slice(pos, n), v.hidden_rows(n))
+        end
+        prefill_seconds = clock - start
+        boundary = ids.size - 1
+        drafter.process_last_prompt(boundary, ids.last)
+        first_row = v.step(ids.last)
+        drafter.set_pending(v.hidden_rows(1))
+        prompt_eval_seconds = clock - start
+        anchor = sampling.sample(first_row, rng)
+        first = clock
+        rounds, emitted, proposed, accepted, elapsed = Speculative.decode(v, drafter, vocab, anchor, limit, capacity, width,
+                                                                          sampling, rng, draft_rng, 0.0, adaptive) { |id| yield id }
+        secs = clock - first
+        warn "prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)" %
+          [ids.size-1, batch, prefill_seconds, (ids.size-1)/prefill_seconds] if ids.size > 1
+        warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size, prompt_eval_seconds, ids.size/prompt_eval_seconds]
+        warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
+          [ids.size, first-start, ids.size/(first-start), emitted, [emitted-1,0].max/secs]
+        if rounds > 0
+          warn "adaptive window: #{adaptive.shortened} shorter, #{adaptive.lengthened} longer than confidence cutoff" if adaptive
+          warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds, accepted, proposed, (emitted-1).to_f/rounds]
+          elapsed.each { |name, time| warn "%.3f ms/round %s" % [time*1000/rounds, name] }
+        end
+      end
+    ensure
+      lifetime.close
     end
   end
 end

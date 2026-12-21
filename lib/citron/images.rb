@@ -128,6 +128,7 @@ module Citron
     # byteslice and unpack (about 90 ms for a 65,024-token prefill, now 60).
     def append_text(ids, slot, upcoming, base)
       n = ids.size
+      return words(slot, 0) if n.zero?
       t = (upcoming...upcoming+n).to_a
       @table << t.zip(t, t, t.map(&:succ), Array.new(n, base)).flatten!.pack('L*')
       @ids.concat(ids)

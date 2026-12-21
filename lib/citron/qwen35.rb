@@ -18,6 +18,11 @@ module Citron
       verifier ? 512 : 768
     end
 
+    def initialize(*args, mtp: false, **kwargs)
+      @mtp = mtp
+      super(*args, **kwargs)
+    end
+
     private
 
     def meta(key) = @model.metadata.fetch("qwen35.#{key}")
@@ -79,7 +84,9 @@ module Citron
       ((layer + 1) % meta('full_attention_interval')).zero?
     end
 
-    def head_input(x) = norm(x, 'output_norm', @emb)
+    def head_input(x)
+      @mtp ? x : norm(x, 'output_norm', @emb)
+    end
 
     def build_layer(x, layer)
       @layer = layer
@@ -106,9 +113,9 @@ module Citron
     end
 
     def prompt_operations
-      return @cache_only_prompt if @cache_only_prompt && !@saving_prefix
+      return @cache_only_prompt if @cache_only_prompt && !@saving_prefix && !@mtp
       return short_operations if @batch<=8 && !@split_ffn
-      super
+      @dispatches
     end
 
     def recurrent(x)
@@ -205,6 +212,23 @@ module Citron
 
   class Qwen35PromptGraph < Qwen35
     include PromptGraph
+
+    private
+
+    def build_layer(x, layer)
+      output = super
+      if @mtp && layer == meta('block_count') - meta('nextn_predict_layers') - 1
+        @layer = nil
+        output = norm(output, 'output_norm', @emb)
+        @hidden_output = true
+      end
+      output
+    end
+
+    def record_aux_outputs(ctx, width)
+      return unless @hidden_output && width > 1
+      Compute.output(ctx, @output*4, width*@output_size*4)
+    end
   end
 
   class Qwen35CompletionGraph < Qwen35PromptGraph
@@ -328,6 +352,7 @@ module Citron
     end
 
     def record_aux_outputs(ctx, width)
+      super
       if @tap_source
         rows = [width,2048].min
         Compute.link(ctx,ctx,@tap*4,(@tap_source+(width-rows)*@emb)*4,rows*@emb*4)
@@ -428,6 +453,10 @@ module Citron
   end
 
   class Qwen35Verifier < Qwen4Verifier
+    def hidden_rows(width)
+      graph, _, arena = @active[-2]
+      arena[graph.output*4, width*graph.emb*4]
+    end
   end
 
   module ModelSupport

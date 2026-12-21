@@ -170,6 +170,18 @@ module Citron
       Compute.check(Compute.run_chain(@chain,1,Compute::LOAD_STATE))
     end
 
+    def propose(pos,anchor,width,sampling,rng,confidence,adaptive)
+      DFlash2.propose(self,pos,anchor,width,sampling,rng,confidence,adaptive)
+    end
+
+    def after_verify(pos,accepted_count,_block,_proposals_size,_hidden_rows)
+      inject(pos,accepted_count,defer:true)
+    end
+
+    def process_decode_token(pos,_anchor,_hidden_rows)
+      inject(pos,1)
+    end
+
     def lattice(pos,anchor)
       raise 'missing committed features' unless pos==@next_pos
       @host[@params*4,16] = [pos,@width,@first,anchor].pack('L4')

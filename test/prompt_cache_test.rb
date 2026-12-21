@@ -31,6 +31,43 @@ class PromptCacheTest < Minitest::Test
         @rows.first(n)
       end
     end
+    def hidden_rows(n) = "\0" * (n * 4)
+    def step(id)
+      @tokens.concat([id])
+      [id, 0.0].pack('L<e')
+    end
+    def images=(_)
+      nil
+    end
+    def parent_context = nil
+  end
+
+  class MtpDraft
+    attr_reader :position, :calls, :rewinds
+    def initialize
+      @position = 0
+      @calls = []
+      @rewinds = []
+    end
+    def flush_injection = nil
+    def process_prefill_batch(pos, ids, hidden_rows)
+      @calls << [:prefill, pos, ids, hidden_rows.bytesize]
+      @position = pos + ids.size
+    end
+    def process_last_prompt(pos, id)
+      @calls << [:last, pos, id]
+      @position = pos + 1
+    end
+    def set_pending(hidden_rows)
+      @calls << [:pending, hidden_rows.bytesize]
+    end
+    def snapshot = [@position, "\0" * 4]
+    def rewind(snapshot)
+      @rewinds << (snapshot ? snapshot[0] : 0)
+      @position = snapshot ? snapshot[0] : 0
+    end
+    def state_bytes = 16
+    def kv_bytes(n) = 8 * n
   end
 
   def setup
@@ -125,5 +162,33 @@ class PromptCacheTest < Minitest::Test
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
       assert_equal 3,warm(cache,[1,2,3,4])
     end
+  end
+
+  def test_mtp_bind_prefills_draft_and_reuses_checkpoint
+    cache = Citron::PromptCache.new(nil,nil,32768,mtp:true,mtp_width:4)
+    draft = MtpDraft.new
+    open = ->(*, **, &ready) { ready.call(Target.new) }
+    decode = ->(_v,_drafter,_vocab,anchor,_limit,_capacity,_width,_sampling,_rng,_draft_rng,_confidence,_adaptive, &blk) do
+      blk.call(anchor)
+    end
+    Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::MtpDrafter.stub(:new, ->(*, **) { draft }) do
+        Citron::Speculative.stub(:decode, decode) do
+          ids = [1,2,3,4,5]
+          emitted = []
+          cache.generate(ids, 1, sampling:@sampling, seed:1, reuse:true, key:nil) { |id| emitted << id }
+          assert_equal [5], emitted
+          assert_equal [[:prefill, 0, [1,2,3,4], 16], [:last, 4, 5], [:pending, 4]], draft.calls
+          assert_equal 5, draft.position
+          emitted = []
+          cache.generate(ids, 1, sampling:@sampling, seed:1, reuse:true, key:nil) { |id| emitted << id }
+          assert_equal [5], emitted
+          assert_equal [4], draft.rewinds
+          assert_equal [[:prefill, 0, [1,2,3,4], 16], [:last, 4, 5], [:pending, 4], [:last, 4, 5], [:pending, 4]], draft.calls
+        end
+      end
+    end
+  ensure
+    cache.close
   end
 end

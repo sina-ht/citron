@@ -347,6 +347,10 @@ void cache_write_pair() {
     }
 }
 void qwen4_op() {
+    if(p.op==46 && idx<p.e) {
+        put(p.c+idx, idx<p.d ? readf(p.a+idx) : readf(p.b+idx-p.d));
+        return;
+    }
     if(p.op==43) {
         if(w[p.d]!=0) return;
         // One workgroup per language projects the float input to the LM head.

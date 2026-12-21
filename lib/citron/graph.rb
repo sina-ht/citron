@@ -6,7 +6,7 @@ module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
-    attr_reader :input, :output, :position, :checkpoints, :ctx
+    attr_reader :input, :output, :position, :checkpoints, :ctx, :hidden_output, :emb, :output_size
     attr_writer :storage_bytes
     protected attr_reader :weights
 
@@ -31,6 +31,7 @@ module Citron
       @zero = []
       @kv_layout = []
       @checkpoints = {}
+      @hidden_output = false
       @emb = meta('embedding_length')
       @eps = bits(meta('attention.layer_norm_rms_epsilon'))
       @capacity = capacity
@@ -71,6 +72,15 @@ module Citron
       end
     end
 
+    def transfer_kv_range(ctx, pos, count, data = nil)
+      return [] if count.zero?
+      reader = data&.each
+      @kv_layout.map do |offset,stride,ratio|
+        n = (count/ratio)*stride*4
+        Compute.transfer_kv(ctx,(offset + pos*stride)*4,@kv_scratch.first*4,@kv_scratch.last*4,n,reader&.next)
+      end
+    end
+
     attr_accessor :workspace_bytes
 
     def shader_path(name)
@@ -78,9 +88,9 @@ module Citron
       File.expand_path("../../build/#{dir}/#{name}.spv", __dir__)
     end
 
-    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
+    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, parent: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: parent || previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes
@@ -286,8 +296,10 @@ module Citron
       offset
     end
 
+    def weight_key(name) = @layer ? "blk.#{@layer}.#{name}" : name
+
     def weight(name)
-      key = @layer ? "blk.#{@layer}.#{name}" : name
+      key = weight_key(name)
       return @weights.fetch(key) if @owner
       @weights[key] ||= begin
         t = @model.tensors.fetch(key)

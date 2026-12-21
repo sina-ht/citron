@@ -344,6 +344,17 @@ class ServerTest < Minitest::Test
     assert_includes JSON.parse(body).dig('error', 'message'), 'Conflicting thinking settings'
   end
 
+  def test_properties_report_vision_modality_when_mmproj_is_configured
+    model = Struct.new(:metadata, :path).new({'tokenizer.chat_template' => 'template'}, 'fake.gguf')
+    @server.instance_variable_set(:@model, model)
+    @server.instance_variable_set(:@architecture, 'qwen35')
+    @server.instance_variable_set(:@reasoning, 'xhigh')
+    @server.instance_variable_set(:@defaults, Citron::Sampling.new(reasoning: 'xhigh', architecture: 'qwen35'))
+    assert_equal false, @server.send(:properties).dig(:modalities, :vision)
+    @server.instance_variable_set(:@images, Object.new)
+    assert_equal true, @server.send(:properties).dig(:modalities, :vision)
+  end
+
   def test_properties_report_architecture_reasoning_caps
     model = Struct.new(:metadata, :path).new({'tokenizer.chat_template' => 'template'}, 'fake.gguf')
     @server.instance_variable_set(:@model, model)

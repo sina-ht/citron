@@ -231,7 +231,10 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
+    def parent_context = @active.first[1]
+    def hidden_rows(_width) = nil
+
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, mtp: false, &work)
       architecture = model.metadata.fetch('general.architecture')
       if architecture == 'qwen35'
         require_relative 'qwen35' unless defined?(Citron::Qwen35Verifier)
@@ -256,12 +259,15 @@ module Citron
       raise ArgumentError, 'invalid context' unless capacity.between?(1, context_length)
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
+      options[:mtp] = mtp if architecture == 'qwen35' && mtp
       if ordinary
         groups = completion_class.groups(model,0...layers,capacity,batch,looped:looped,**options)
-        groups << model_class.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups << model_class.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,
+                                  **(architecture == 'qwen35' && mtp ? {mtp: true} : {}))
       else
         groups = verifier_graph_class.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << verifier_graph_class.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups << verifier_graph_class.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,
+                                           **(architecture == 'qwen35' && mtp ? {mtp: true} : {}))
       end
       embedding = embedding_class.new(model)
       lifetime&.defer { embedding.close }
@@ -271,7 +277,7 @@ module Citron
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
-          g.run(resident:true,previous:prev,gpu_index:gpu_index,readback:g==groups.last,lifetime:lifetime) do |ctx,arena,name|
+          g.run(resident:true,previous:prev,gpu_index:gpu_index,readback:g==groups.last || g.hidden_output,lifetime:lifetime) do |ctx,arena,name|
             bind.call(active+[[g,ctx,arena]],name)
           end
         end

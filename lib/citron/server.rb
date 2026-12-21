@@ -102,7 +102,7 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   mmproj: nil, model_id: nil, reasoning: nil, seed: nil, max_output_tokens: nil, **sampling_options)
+                   mmproj: nil, model_id: nil, reasoning: nil, seed: nil, max_output_tokens: nil, mtp: false, mtp_width: nil, **sampling_options)
       @seed, @max_output_tokens = seed, max_output_tokens
       @sampling_options = sampling_options
       @model = GGUF.new(path)
@@ -110,6 +110,14 @@ module Citron
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
       raise ArgumentError, 'DFlash2 drafter is not supported for qwen35' if draft && ModelSupport.qwen35?(@model)
+      if mtp
+        raise ArgumentError, '--mtp requires a qwen35 model' unless ModelSupport.qwen35?(@model)
+        raise ArgumentError, '--mtp requires one nextn_predict_layers block' unless ModelSupport.meta(@model,'nextn_predict_layers') == 1
+        raise ArgumentError, '--mtp and --draft cannot be combined' if draft
+        raise ArgumentError, '--mtp-width must be between 2 and 8' unless (mtp_width || 4).between?(2,8)
+      elsif mtp_width
+        raise ArgumentError, '--mtp-width requires --mtp'
+      end
       @reasoning = reasoning || Sampling.default_effort(@architecture)
       @defaults = Sampling.new(reasoning: @reasoning, draft: draft, architecture: @architecture, **sampling_options)
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
@@ -124,7 +132,7 @@ module Citron
         raise ArgumentError, 'unsupported image token ID' unless image_token == Images::TOKEN
         @images = Images.new(mmproj,@vocab,ModelSupport.meta(@model,'embedding_length'))
       end
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@images)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@images,mtp:mtp,mtp_width:mtp_width)
       @slot = Mutex.new
       @created = Time.now.to_i
     end
@@ -181,7 +189,7 @@ module Citron
 
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: false, audio: false, video: false},
+       modalities: {vision: !@images.nil?, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling.caps_efforts(@architecture),
                             reasoning_effort_rejected: Sampling.rejected_efforts(@architecture)},
