@@ -762,3 +762,64 @@ tail candidates against the Vulkan llama.cpp build.
   tests for completion full tail schedules and `full_mode_for` mappings, full tail attention/
   FFN labels, MtpPrefillGraph skipping full schedules, and `Graph#record_last_prompt_head`
   lane link and extra-input upload. Native extension rebuilt with `Compute.rebegin_prompt`.
+
+### 11.4 Dynamic tail widths for CLI generation (Strix Halo)
+
+This pass targets the fixed-width remainder problem directly: CLI generation now selects
+dynamic tail widths for the actual prompt remainder instead of using the cached graph's
+progressive power-of-two tiles.
+
+- **Dynamic tails for CLI ordinary, MTP, and DFlash2.** `PromptGraph.tail_modes` accepts
+  `dynamic: true`; `PromptGraph#initialize`, `Qwen4Verifier.open`, `MtpPrefillGraph`, and
+  `MtpDrafter` carry the option. `Generation.generate` passes `dynamic_tails: true` for
+  ordinary and DFlash2 CLI paths and for MTP target/drafter graphs. `PromptCache.bind` does
+  not pass it, so cached server graphs keep the fixed progressive tiles needed for later
+  remainders. Dynamic tails use the same remainder decomposition (`bulk`, `64`, `32`,
+  `short`) but for batch 32 and 768 too. Remainders 9–16 use `partial16`, 17–31 use
+  `partial32`, and 3–8 use `partial8`; these kernels read each weight block once per row
+  tile across the partial window instead of rereading weights for separate power-of-two
+  chunks.
+- **Widths exercised.** Ordinary hello13 (batch 32) now uses one width-13 `partial16` tail
+  instead of 8+4+scalar decode of the last token; short20 uses width-20 `partial32` instead
+  of 16+4. Ordinary medium170 (batch 768) uses 128+32+10 instead of 128+32+8+2; long620
+  uses 512+64+32+12 instead of 512+64+32+8+4. Parity312 uses 256+32+24 instead of
+  128+128+32+16+8. MTP hello13/short20 use the same width-13/20 tails; MTP medium170/long620
+  already used dynamic batch-512 tails (128+32+10 and 512+64+32+12).
+- **Ordinary CLI results (medians).** 12-token runs: hello13 0.199 s / 65.4 t/s (prefill
+  13 tokens 0.188 s / 69.7 t/s; from 0.420/31.0); short20 0.257 s / 77.7 t/s (prefill 20
+  tokens 0.244 s / 82.0; from 0.312/64.1); medium170 0.842 s / 202.0 t/s (prefill 170 tokens
+  0.829 s / 205.2; from 0.952/178.5); long620 1.849 s / 335.4 t/s (prefill 620 tokens
+  1.837 s / 337.6; from 1.955/317.1). 64-token runs: medium170 0.843 s / 201.7 t/s (prefill
+  0.830 s / 204.9); long620 1.856 s / 334.1 t/s (prefill 1.843 s / 336.4). Decode remained
+  ~7.16 t/s.
+- **MTP CLI results (medians).** 12-token runs: hello13 0.206 s / 63.1 t/s (prefill 13
+  tokens 0.193 s / 67.2; from 0.442/29.4); short20 0.265 s / 75.4 t/s (prefill 20 tokens
+  0.252 s / 79.5; from 0.331/60.5); medium170 0.880 s / 193.2 t/s (prefill 170 tokens 0.868
+  s / 195.9; from 0.871/195.1); long620 1.924 s / 322.3 t/s (prefill 620 tokens 1.912 s /
+  324.3; from 1.920/323.0). 64-token runs: medium170 0.871 s / 195.1 t/s, generation
+  14.44–14.96 t/s; long620 1.913 s / 324.0 t/s, generation 15.41–15.57 t/s. Acceptance stayed
+  unchanged: 9/9, 6/15, 7/15, 43/66, 44/63. Greedy outputs remained identical.
+- **Comparison with Vulkan llama.cpp.** Citron now beats Vulkan server warm prompt eval on
+  hello13 ordinary (65.4 vs 36.14 t/s) and MTP (63.1 vs 35.04 t/s), and on short20 ordinary
+  (77.7 vs 53.7) and MTP (75.4 vs 51.89). It still trails Vulkan server warm on ordinary
+  medium170 (202.0 vs 232.0 t/s; ~109 ms gap) and long620 (335.4 vs 354.9; ~102 ms), and on
+  MTP medium170 (193.2 vs 220.29; ~108 ms) and long620 (322.3 vs 344.69; ~125 ms). Citron MTP
+  64-token prompt eval beats llama-cli (195.1 vs 163.9 at medium, 324.0 vs 282.55 at long).
+  Decode remains close (~7.16 vs 7.33–7.35 t/s).
+- **Remaining blocker.** Dynamic tails remove the fixed-width rereads for CLI remainders, but
+  partial kernels still use scalar packed-dot/F16 WMMA tiles and reread weights across tail
+  chunks; Vulkan llama.cpp still amortizes arbitrary-width tails with coopmat1 int8 MMQ for
+  Q8_0 weights and Q8_1 activations. RADV FP32 cooperative matrix still crashes at pipeline
+  creation, generalized int8 coopmat MMQ remains slower than scalar packed-dot/F16 WMMA plus
+  staging barriers, and the prompt-cache server path still uses fixed cached tails and scalar
+  decode of the last token because checkpointing at `ids.size-1` is required for prefix reuse.
+- **Correctness and parity.** Dynamic fused vs fixed fused logits: hello13 relative L2
+  0.0139671 max 0.135926 top1 9419 both top20 overlap 20/20; short20 0.0124839 max 0.116985
+  top1 332 both overlap 19/20; medium170 and long620 exact (relative L2 0 max 0, top1 332
+  both, overlap 20/20); parity312 0.04373 max 0.702959 top1 9419 both overlap 19/20. Greedy
+  outputs remained identical across hello/short/medium/long at limits 12 and 64 for ordinary
+  and MTP. MTP acceptance counts stayed unchanged. Prompt-cache server path unchanged.
+- **Tests.** Full `rake test` passes: 37 Qwen35 runs / 406 assertions, 9 PromptCache runs /
+  79 assertions, 5 speculative runs / 32 assertions, 15 server runs / 139 assertions, 5
+  sampling runs / 48 assertions, plus native/looped/phase/workspace suites. Added tests for
+  dynamic tail modes at batch 32/768 and dynamic completion/MTP full-tail schedules.
