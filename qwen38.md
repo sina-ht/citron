@@ -799,11 +799,18 @@ progressive power-of-two tiles.
   324.3; from 1.920/323.0). 64-token runs: medium170 0.871 s / 195.1 t/s, generation
   14.44–14.96 t/s; long620 1.913 s / 324.0 t/s, generation 15.41–15.57 t/s. Acceptance stayed
   unchanged: 9/9, 6/15, 7/15, 43/66, 44/63. Greedy outputs remained identical.
+- **Partial32 wave32 variant.** `Qwen4#variant_loader` now loads `qwen4_verify_partial32`
+  with the wave32 variant. Selective wave32 was chosen because applying wave32 to partial16
+  and projection16 slowed medium/long tails (ordinary medium170 0.829 -> 0.949 s, long620
+  1.837 -> 1.884 s). Partial32 wave32 improved short20 ordinary from 0.257 s / 77.7 t/s to
+  0.246 s / 81.4 t/s (prefill20 0.244 -> 0.232 s / 86.2 t/s) and MTP short20 from 0.265 s /
+  75.4 t/s to 0.250 s / 80.0 t/s. Hello13 and medium/long stayed unchanged; parity remained
+  unchanged.
 - **Comparison with Vulkan llama.cpp.** Citron now beats Vulkan server warm prompt eval on
   hello13 ordinary (65.4 vs 36.14 t/s) and MTP (63.1 vs 35.04 t/s), and on short20 ordinary
-  (77.7 vs 53.7) and MTP (75.4 vs 51.89). It still trails Vulkan server warm on ordinary
-  medium170 (202.0 vs 232.0 t/s; ~109 ms gap) and long620 (335.4 vs 354.9; ~102 ms), and on
-  MTP medium170 (193.2 vs 220.29; ~108 ms) and long620 (322.3 vs 344.69; ~125 ms). Citron MTP
+  (81.4 vs 53.7) and MTP (80.0 vs 51.89). It still trails Vulkan server warm on ordinary
+  medium170 (202.0 vs 232.0 t/s; ~109 ms gap) and long620 (334.8 vs 354.9; ~105 ms), and on
+  MTP medium170 (195.1 vs 220.29; ~99 ms) and long620 (322.4 vs 344.69; ~124 ms). Citron MTP
   64-token prompt eval beats llama-cli (195.1 vs 163.9 at medium, 324.0 vs 282.55 at long).
   Decode remains close (~7.16 vs 7.33–7.35 t/s).
 - **Remaining blocker.** Dynamic tails remove the fixed-width rereads for CLI remainders, but
