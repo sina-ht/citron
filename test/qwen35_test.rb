@@ -444,6 +444,42 @@ class Qwen35Test < Minitest::Test
     end
   end
 
+  def test_dynamic_tail_modes_for_cli_remainders
+    assert_equal [[13, 21]], Citron::Qwen35PromptGraph.tail_modes(32, 13, dynamic: true)
+    assert_equal [[20, 21]], Citron::Qwen35PromptGraph.tail_modes(32, 20, dynamic: true)
+    assert_equal [[128, 20], [64, 30], [32, 14], [10, 21]],
+                 Citron::Qwen35PromptGraph.tail_modes(768, 170, dynamic: true)
+    assert_equal [[512, 20], [64, 30], [32, 14], [12, 21]],
+                 Citron::Qwen35PromptGraph.tail_modes(768, 620, dynamic: true)
+    assert_equal [[256, 20], [64, 30], [32, 14], [24, 21]],
+                 Citron::Qwen35PromptGraph.tail_modes(768, 312, dynamic: true)
+    assert_equal [[16, 20], [8, 25], [4, 26], [2, 27]],
+                 Citron::Qwen35PromptGraph.tail_modes(32, 13)
+  end
+
+  def test_dynamic_completion_graph_builds_full_tail_schedules
+    model = fake_model
+    graph32 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 32, prompt_tokens: 13,
+                                                prompt_cache_layer: 63, checkpoints: false, dynamic_tails: true)
+    tails32 = graph32.instance_variable_get(:@tails)
+    assert_equal [21], tails32.keys
+    assert_equal [13], tails32.values.map(&:first)
+    full32 = graph32.instance_variable_get(:@full_tails)
+    assert_equal [2, 3], full32.keys
+    assert_equal [32, 13], full32.values.map(&:first)
+    assert_equal 3, graph32.full_mode_for(13)
+
+    graph768 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 768, prompt_tokens: 170,
+                                                 prompt_cache_layer: 63, checkpoints: false, dynamic_tails: true)
+    tails768 = graph768.instance_variable_get(:@tails)
+    assert_equal [20, 30, 14, 21], tails768.keys
+    assert_equal [128, 64, 32, 10], tails768.values.map(&:first)
+    full768 = graph768.instance_variable_get(:@full_tails)
+    assert_equal [2, 3, 4, 5, 6], full768.keys
+    assert_equal [768, 128, 64, 32, 10], full768.values.map(&:first)
+    assert_equal 6, graph768.full_mode_for(10)
+  end
+
   def test_completion_graph_builds_tail_schedules_for_cached_widths
     model = fake_model
     graph32 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 32, prompt_tokens: 98,
@@ -847,6 +883,13 @@ class Qwen35Test < Minitest::Test
     assert_includes widths, 8
     assert_equal 9, tails.find { |_, entry| entry.first == 1 }&.first
     assert_nil graph.instance_variable_get(:@full_tails)
+
+    dynamic = Citron::MtpPrefillGraph.new(model, [64], 8192, batch: 32, prompt_tokens: 13,
+                                           prompt_cache_layer: 64, logits: false, checkpoints: false,
+                                           dynamic_tails: true)
+    dynamic_tails = dynamic.instance_variable_get(:@tails)
+    assert_equal [13, 8, 7, 6, 5, 4, 3, 2, 1], dynamic_tails.values.map(&:first)
+    assert_equal 21, dynamic_tails.find { |_, entry| entry.first == 13 }&.first
   end
 
   def test_qwen35_mtp_validation_and_width

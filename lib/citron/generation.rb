@@ -103,7 +103,7 @@ module Citron
       layers = ModelSupport.layers(model)
       embedding_class = ModelSupport.embedding_class(model)
       embedding = embedding_class.new(model)
-      graphs = ModelSupport.completion_graph_class(model).groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size,prompt_cache_layer:layers-1)
+      graphs = ModelSupport.completion_graph_class(model).groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size,prompt_cache_layer:layers-1,dynamic_tails:true)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
@@ -257,7 +257,7 @@ module Citron
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
+      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1,dynamic_tails:true) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
           start = clock
@@ -310,9 +310,10 @@ module Citron
       adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : nil
       history = ids.last(Sampling::HISTORY+1)[0...-1] if sampling.penalties?
       Qwen4Verifier.open(model, capacity, gpu_index: gpu_index, langfix: langfix, candidates: candidates, sampling: sampling,
-                         taps: [], looped: looped, batch: batch, device_features: false, prompt_tokens: ids.size, mtp: true) do |v|
+                         taps: [], looped: looped, batch: batch, device_features: false, prompt_tokens: ids.size, mtp: true,
+                         dynamic_tails: true) do |v|
         drafter = MtpDrafter.new(model, capacity, batch, ids.size, gpu_index: gpu_index, lifetime: lifetime,
-                                 width: width, parent: v.parent_context, candidates: candidates)
+                                 width: width, parent: v.parent_context, candidates: candidates, dynamic_tails: true)
         warn "#{v.device}, MTP width #{width}"
         start = clock
         final_width = nil

@@ -234,7 +234,7 @@ module Citron
     def parent_context = @active.first[1]
     def hidden_rows(_width) = nil
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, mtp: false, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, mtp: false, dynamic_tails: false, &work)
       architecture = model.metadata.fetch('general.architecture')
       if architecture == 'qwen35'
         require_relative 'qwen35' unless defined?(Citron::Qwen35Verifier)
@@ -260,6 +260,7 @@ module Citron
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
       options[:mtp] = mtp if architecture == 'qwen35' && mtp
+      options[:dynamic_tails] = true if dynamic_tails
       if ordinary
         groups = completion_class.groups(model,0...layers,capacity,batch,looped:looped,**options)
         groups << model_class.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,
