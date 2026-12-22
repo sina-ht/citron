@@ -553,3 +553,124 @@ Follow-up optimization pass focused on the remaining prompt-eval gap:
   sampling runs / 48 assertions, plus native/looped/phase/workspace suites. Added Qwen35
   expectations for fused WMMA 128 and half-planes WMMA 128/256; updated half-planes prompt
   32 grid expectations.
+
+### 11.2 Tail optimization and Vulkan llama.cpp comparison (Strix Halo)
+
+This pass targets the remaining prompt-eval tail gap and compares against the
+Vulkan llama.cpp build, which is the primary backend comparison for Citron. The
+earlier HIP-only blocker in 11.1 is retained as historical context.
+
+- **Fused 16-token gate+up projection.** Added `shaders/qwen4_projection_fused.comp`
+  (`build/qwen4_projection_fused16.spv`, `TOKEN_TILE=16`, plus workspace variant). It reuses
+  both gate and up weight blocks across 16 prompt positions and combines them into one
+  fused output. `Qwen4#schedule_projection` selects it for fused gate+up when batch is 64
+  or 128, batch % 16 == 0, both formats are Q8_0, the second weight is nonzero, rows >= 512,
+  cols >= 1024, and cols is not 2048/4096. Focused 60-run medians: batch 64 fused16 1.677 ms
+  vs tile_prompt fused 1.771 ms; batch 128 3.239 vs 3.469 ms. Isolated parity vs tile_prompt
+  fused was exact (relative L2 0, max 0).
+- **16-token scalar projection for aligned tails.** `build/qwen4_projection_prompt.spv`
+  (`TOKEN_TILE=16`) is now scheduled for non-fused compact projections when batch is 16–128,
+  batch % 16 == 0, rows >= 512, cols >= 1024, and cols is not 2048/4096. This preempts
+  dense WMMA 128 at batch 64/128 and tile_prompt at batch 16/32. Current isolated medians
+  vs tile_prompt: batch 16 ffn_down 0.497 vs 0.505 ms, attn_qkv 0.302 vs 0.318, attn_output
+  0.109 vs 0.144; batch 32 ffn_down 0.544 vs 0.721, attn_qkv 0.346 vs 0.411, attn_output
+  0.171 vs 0.247; batch 64 ffn_down 0.796 vs 1.472, attn_qkv 0.499 vs 0.776, attn_output
+  0.288 vs 0.455; batch 128 ffn_down 2.105 vs 4.287, attn_qkv 0.939 vs 2.095, attn_output
+  0.540 vs 0.941. Parity vs tile_prompt was exact (relative L2 0, max 0).
+- **Partial-window tail kernels.** Compiled `build/qwen4_verify_partial16.spv`
+  (`TOKEN_TILE=16 -DPARTIAL_WINDOW`) and `build/qwen4_verify_partial32.spv`
+  (`TOKEN_TILE=32 -DPARTIAL_WINDOW`) from `shaders/tile_matvec.comp`, plus workspace variants.
+  Selection covers compact projections with rows >= 512 and cols >= 1024 for widths 3–31
+  not divisible by 8: widths 3–7 use existing partial8, 9–16 use partial16, 17–31 use
+  partial32. Width 24 deliberately keeps tile_prompt TOKEN_TILE=8 because tile_prompt8 beats
+  partial32 there (ffn_down 0.604 vs 0.774 ms, attn_qkv 0.350 vs 0.496, attn_output 0.197 vs
+  0.223, fused gate+up 0.918 vs 1.340). Partial kernels beat tile_matvec TOKEN_TILE=1 fallback
+  for widths 3–7, 9–16, and 17–31, e.g. width 31 partial32 ffn_down 0.908 vs 1.355 ms,
+  attn_output 0.269 vs 0.391, fused gate+up 2.032 vs 2.948; width 20 partial32 ffn_down
+  0.702 vs 0.851, attn_output 0.194 vs 0.251, fused 1.219 vs 1.408; width 11 partial16
+  ffn_down 0.519 vs 0.566, attn_output 0.118 vs 0.165, fused 0.996 vs 1.061. Partial8 is
+  slightly slower on attn_qkv at widths 3/5/6 (e.g. width 5 0.283 vs 0.274 ms) but faster on
+  ffn_down, attn_output, and fused gate+up. Parity validation: partial8 widths 3–8, partial16
+  widths 9–16, and partial32 widths 17–31 all matched tile_matvec1 exactly (relative L2 0,
+  max 0) across ffn_down, attn_qkv, attn_output, and fused gate+up. Partial8 is wrong above
+  width 8 and partial16 wrong above width 16, so selection keeps them within their ranges.
+- **Build rule correction.** The partial16/partial32 pattern rule initially also matched
+  `qwen4_verify_partial.spv` with an empty stem, producing an invalid `-DTOKEN_TILE=` command
+  on forced rebuild. `ext/citron/shaders.mk` now has an explicit TOKEN_TILE=8 rule for
+  partial8 and a pattern rule only for partial16/partial32.
+- **Prefill tail timings.** Ordinary medium 170-token prefill total fell from 1.0069 s to
+  0.9404 s: width128 0.4883 s (vs 0.531 s), width32 0.1838 s (vs 0.2078 s), width8 0.1396 s,
+  decode 0.1287 s. Ordinary long 620-token prefill total fell from 2.1226 s to 2.0755 s:
+  width512 1.2274 s, width64 0.263 s (vs 0.3011 s), width32 0.1852 s (vs 0.2075 s), width8
+  0.1413 s, width2 0.13 s, decode 0.1287 s. MTP verifier prefill fell from 0.938 s to 0.8456 s
+  at 170 tokens (width128 0.5034, width32 0.1885, width9 0.1537) and from 1.967 s to 1.8737 s
+  at 620 tokens (width512 1.2498, width64 0.2685, width32 0.1887, width11 0.1667). Batch-512
+  verifier profile remained in the same range: 1235.142 ms total, with fused WMMA128 517.484,
+  dense WMMA256 480.810, half-planes WMMA128 102.992, delta wave 47.396, prepare prompt
+  23.042, and remaining ops ~63.4 ms.
+- **Current Citron prompt-eval medians.** Ordinary 12-token runs: 13 tokens prompt eval
+  0.428 s / 30.4 t/s (prefill 0.289 s / 41.5 t/s); 20 tokens 0.567 s / 35.3 t/s (prefill
+  0.428 s / 44.4 t/s); 170 tokens 1.094 s / 155.4 t/s (prefill 0.948 s / 178.3 t/s); 620
+  tokens 2.206 s / 281.0 t/s (prefill 2.067 s / 299.5 t/s). Ordinary 64-token runs: 170 tokens
+  prompt eval 1.088 s / 156.3 t/s (prefill 0.9485 s / 178.2 t/s); 620 tokens 2.217 s / 279.6
+  t/s (prefill 2.0775 s / 297.9 t/s). Decode remained ~7.15 t/s. Compared with the prior pass
+  (148.3/273.3 t/s at 170/620 tokens), ordinary prompt eval improved to 155.4/281.0 t/s.
+  MTP 12-token runs: 13 tokens prompt eval 0.442 s / 29.4 t/s (prefill 0.302 s / 39.7 t/s);
+  20 tokens 0.586 s / 34.1 t/s (prefill 0.446 s / 42.6 t/s); 170 tokens 1.014 s / 167.7 t/s
+  (prefill 0.874 s / 193.4 t/s); 620 tokens 2.043 s / 303.5 t/s (prefill 1.902 s / 325.4
+  t/s). MTP 64-token runs: 170 tokens prompt eval 1.004 s / 169.3 t/s (prefill 0.8635 s /
+  195.7 t/s), generation 14.67 t/s; 620 tokens prompt eval 2.0365 s / 304.4 t/s (prefill
+  1.895 s / 326.6 t/s), generation 15.45 t/s. Compared with the prior pass (157.4/293.5 t/s
+  at 170/620 tokens), MTP prompt eval improved to 167.7/303.5 t/s. MTP 12-token generation:
+  13 tokens 13.88 t/s, 20 tokens 11.40, 170 tokens 11.42, 620 tokens 11.45. Acceptance stayed
+  unchanged: 13 tokens 3 rounds 9/9 accepted; 20 tokens 5 rounds 6/15; 170/620 tokens 5 rounds
+  7/15; 64-token 170 tokens 22 rounds 43/66 (2.864 emitted/round), 620 tokens 21 rounds 44/63
+  (3.000 emitted/round). Per-round costs were draft ~44.7–45.8 ms, verify ~142.8–147.3 ms,
+  commit ~3.1–4.3 ms. Greedy outputs remained identical.
+- **Fresh Vulkan llama.cpp comparison.** Ordinary warm server prompt eval: hello first
+  647.923 ms / 20.06 t/s, hello2 warm 359.73 ms / 36.14 t/s, short 372.342 ms / 53.71 t/s,
+  medium 732.848 ms / 231.97 t/s, long 1746.967 ms / 354.90 t/s; decode ~7.33–7.35 t/s. MTP
+  warm server prompt eval: hello first 768.007 ms / 16.93 t/s, hello2 warm 371.004 ms /
+  35.04 t/s, short 385.406 ms / 51.89 t/s, medium 771.706 ms / 220.29 t/s, long 1798.732 ms /
+  344.69 t/s; predicted generation hello first 10.19/warm 15.55, short 10.22, medium 11.47,
+  long 11.44 t/s. Fresh Vulkan llama-cli MTP 64-token: medium prompt median 163.9 t/s,
+  generation 15.6 t/s; long prompt median 282.55 t/s, generation 14.65 t/s.
+- **Comparison and remaining blocker.** Citron ordinary prompt eval still trails Vulkan on
+  short/medium/long prompts: 35.3 vs 53.7 t/s at 20 tokens, 155.4 vs 232.0 at 170, 281.0 vs
+  354.9 at 620. Citron prefill vs Vulkan prompt_ms is 44.4 vs 53.7, 178.3 vs 232.0, 299.5 vs
+  354.9 t/s (hello is faster: Citron prefill 41.5 vs Vulkan 20.06/36.14 t/s). MTP Citron
+  prompt eval trails Vulkan warm on short/medium/long: 34.1 vs 51.89, 167.7 vs 220.29, 303.5
+  vs 344.69 t/s; MTP prefill is 42.6 vs 51.89, 193.4 vs 220.29, 325.4 vs 344.69 t/s (hello
+  Citron 39.7 vs Vulkan 16.93/35.04). Citron MTP 64-token prompt eval beats llama-cli
+  (169.3 vs 163.9 at medium, 304.4 vs 282.55 at long) but trails Vulkan server warm
+  (220.29/344.69); generation is slower at medium (14.67 vs 15.6) and faster at long (15.45
+  vs 14.65). Decode is close (~7.15 vs 7.33–7.35 t/s). The residual prompt-eval gap is still
+  concrete tail architecture plus decode overhead: Vulkan llama.cpp uses coopmat1 int8 MMQ
+  for batch > 8 Q8_0 weights with Q8_1 activations and handles arbitrary-width tails with
+  amortized weight reads, while Citron splits remainders into fixed widths (e.g. ordinary
+  long620 widths 64+32+8+2, MTP long620 widths 64+32+11) and scalar partial/16-token tiles
+  reread weights per tile. Generalized int8 coopmat MMQ on RADV Strix Halo measured slower
+  than scalar `dotPacked4x8EXT`/F16 WMMA (int8 coopmat throughput ~3.86B products/ms vs scalar
+  ~6.95B products/ms) plus staging/barrier overhead; RADV FP32 coopmat crashed at pipeline
+  creation, so an arbitrary-width BF16 tail kernel is unavailable. Citron prompt eval also
+  includes decode steps while llama.cpp server `prompt_ms` excludes decode: widths-only Citron
+  prompt processing trails Vulkan by ~79 ms at ordinary medium170 and ~200 ms at ordinary
+  long620, and MTP verifier prefill trails by ~74 ms at medium170 and ~75 ms at long620, with
+  decode overhead adding ~128 ms per decode step to Citron prompt eval/prefill. Matching
+  llama.cpp prompt eval on Strix Halo remains blocked by tail architecture and decode overhead;
+  wide batch-512 kernels are competitive and decode is close. Generalized MMQ is not scheduled
+  unless further optimized with llama.cpp-style double-buffer prefetch and RADV wave32 magic-bias
+  settings.
+- **Correctness and parity.** Full-model parity: top-1 9419 across batches 8/16/32/64/128/768/
+  4096; relative L2 0.0559422/0.062403/0.0407624/0.0393158/0.0377135/0.0473877; top20 overlap
+  20/19/19/19/19/19. Long-prompt parity (912 tokens) batch512 relative L2 0.0517224 overlap
+  18/20; batch768 0.0467143 overlap 19/20. Batch4096 long-prompt (1272 tokens) relative L2
+  0.054417 overlap 19/20, exercising workspace variants for partial32/projection16/fused16.
+  State parity max relative L2 0.115483–0.129275, mean 0.023815–0.025092; logit relative L2
+  matched the above values; top-1 9419 all batches. Verify-prefix parity row bytes equal and
+  row/logit relative L2 0 for prefixes 9–32.
+- **Tests.** Full `rake test` passes: 33 Qwen35 runs / 364 assertions, 9 PromptCache runs /
+  79 assertions, 5 speculative runs / 32 assertions, 15 server runs / 139 assertions, 5
+  sampling runs / 48 assertions, plus native/looped/phase/workspace suites. Added Qwen35 tests
+  for aligned tail projection16/fused16, small aligned tails projection16, partial-window
+  widths 5/11/20, and the width24 tile_prompt8 exception.
