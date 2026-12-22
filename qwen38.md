@@ -674,3 +674,91 @@ earlier HIP-only blocker in 11.1 is retained as historical context.
   sampling runs / 48 assertions, plus native/looped/phase/workspace suites. Added Qwen35 tests
   for aligned tail projection16/fused16, small aligned tails projection16, partial-window
   widths 5/11/20, and the width24 tile_prompt8 exception.
+
+### 11.3 Fused last prompt token and further tail candidates (Strix Halo)
+
+This pass implements the feasible decode-overhead reduction and evaluates the remaining
+tail candidates against the Vulkan llama.cpp build.
+
+- **Fused last prompt token in ordinary prefill.** `Generation.generate` now builds the
+  ordinary completion graphs with `prompt_tokens: ids.size` and advances prefill chunks
+  while `pos+width <= ids.size`. The final chunk includes the last prompt token. For the
+  last trunk group, which normally uses `cache_only_prompt` to write only the last layer's
+  K/V rows, `Qwen35CompletionGraph` builds full last-layer schedules for the full batch
+  and every tail width (extra modes 2–10; `full_mode_for(width)` maps width to mode).
+  Earlier chunks keep the cache-only schedule; the final chunk runs the preceding trunk
+  groups with the normal width mode and the last trunk group with its full mode, so the
+  final batch computes the last layer's attention output and FFN and leaves the last token's
+  hidden row at lane `width-1`. `Graph#record_last_prompt_head` then links that lane to the
+  head graph input, uploads penalty/LangFix extra inputs, records scalar logits in a fresh
+  prompt command buffer (`Compute.rebegin_prompt` preserves the decode command buffer), and
+  runs only the head graph. `Qwen4CompletionGraph` has the same full-tail support for Qwen4
+  models. `MtpPrefillGraph` skips full schedules because the drafter only stages K/V rows.
+- **Fused last prompt token in MTP.** `Generation.generate` MTP now prefills all prompt
+  tokens with `prompt_tokens: ids.size`; the drafter's final prefill batch includes the last
+  token and sets its pending hidden row from the target's final batch. The target verifier
+  graph already computes full last-layer prompt schedules because `@mtp` disables
+  `cache_only_prompt`. `Qwen4Verifier#last_prompt_logits(width, id, penalty_history:)`
+  writes the last token's penalty history and LangFix phase and runs the head graph scalar
+  decode from lane `width-1`; `process_last_prompt` and `set_pending` are no longer called
+  after prefill. Head scalar decode costs ~12 ms; trunk scalar decode costs ~129 ms and
+  trunk+head scalar decode ~140 ms, so fusion removes the trunk decode of the last prompt
+  token while retaining only the head projection.
+- **Prompt cache remains unchanged.** `PromptCache` still prefills through `ids.size-1`,
+  checkpoints at that boundary, and decodes the last token. Fusing the last token into a
+  final batch that crosses the boundary would prevent taking the checkpoint at
+  `ids.size-1`; prefix reuse and `cached_tokens` semantics depend on that checkpoint, so
+  server prompt eval is unchanged (medium170 1102.7 ms / 154.2 t/s, long620 2225.7 ms /
+  278.6 t/s in a real cache check).
+- **Further tail candidates rejected.** A llama.cpp-style MMQ prototype with compact Q8_0
+  tile loads, Q8_1 activations, BK_STEP4/QPITCH36 register prefetch, wave32, remap grouping,
+  narrow tiles, and fused-second variants was compiled and benchmarked. It was slower than
+  current scheduled kernels across the tested shapes/batches: ffn_down batch128 mmq128x128
+  1.836 ms vs projection32 1.663; fused gate+up batch512 mmq64x128 12.671 vs fused_wmma128
+  8.640; batch768 18.964 vs 11.560; attn_qkv batch768 mmq64x128 5.002 vs dense_wmma256
+  3.385; attn_output batch768 mmq128x128 3.174 vs dense_wmma256 1.741. Panel kernels for
+  cols 5120/6144/17408 were also tested; they were not better than scheduled kernels
+  (ffn_down panel17408_r1_t32_b17 2.037 ms vs projection16 0.812; attn_output panel6144
+  0.297 vs projection16 0.288; batch512 dense_wmma256 beats panel). Neither MMQ nor panel
+  kernels are scheduled.
+- **Fused prompt-eval results (medians).** Ordinary 12-token runs: hello13 0.420 s / 31.0
+  t/s (prefill 12 tokens 0.281 s / 42.7 t/s; unchanged from 0.428/30.4); short20 0.312 s /
+  64.1 t/s (prefill 20 tokens 0.300 s / 66.6 t/s; from 0.567/35.3); medium170 0.952 s /
+  178.5 t/s (prefill 170 tokens 0.940 s / 180.9 t/s; from 1.094/155.4); long620 1.955 s /
+  317.1 t/s (prefill 620 tokens 1.943 s / 319.1 t/s; from 2.206/281.0). Ordinary 64-token
+  runs: medium170 0.956 s / 177.9 t/s (prefill 0.944 s / 180.1), long620 1.962 s / 316.0
+  t/s (prefill 1.950 s / 318.0). Decode remained ~7.16 t/s. MTP 12-token runs: hello13
+  0.442 s / 29.4 t/s (prefill 13 tokens 0.430 s / 30.2; unchanged); short20 0.331 s / 60.5
+  t/s (prefill 20 tokens 0.319 s / 62.8; from 0.586/34.1); medium170 0.871 s / 195.1 t/s
+  (prefill 170 tokens 0.859 s / 197.8; from 1.014/167.7); long620 1.920 s / 323.0 t/s
+  (prefill 620 tokens 1.908 s / 325.0; from 2.043/303.5). MTP 64-token runs: medium170
+  0.876 s / 194.1 t/s (prefill 0.864 s / 196.8), generation 14.01–14.92 t/s; long620
+  1.910 s / 324.6 t/s (prefill 1.898 s / 326.6), generation 15.56–15.68 t/s. Acceptance
+  stayed unchanged: 9/9, 6/15, 7/15, 43/66, 44/63. Greedy outputs remained identical.
+- **Comparison with Vulkan llama.cpp.** Citron now beats Vulkan server warm prompt eval on
+  short20 ordinary (64.1 vs 53.7 t/s) and MTP (60.5 vs 51.89 t/s), and beats llama-cli MTP
+  64-token prompt eval (194.1 vs 163.9 at medium, 324.6 vs 282.55 at long). It still trails
+  Vulkan server warm on hello13 (31.0 vs 36.14 ordinary, 29.4 vs 35.04 MTP), ordinary
+  medium170 (178.5 vs 232.0), ordinary long620 (317.1 vs 354.9), MTP medium170 (195.1 vs
+  220.29), and MTP long620 (323.0 vs 344.69). Fusion removed decode overhead (~129 ms trunk
+  scalar decode per last token; ~12 ms head scalar decode remains), but the residual gap is
+  still the tail architecture: Citron splits remainders into fixed-width batches (e.g.
+  ordinary long620 512+64+32+8+4, MTP long620 512+64+32+12) and rereads weights per tail,
+  while Vulkan llama.cpp processes arbitrary-width tails with amortized reads. RADV FP32
+  cooperative matrix still crashes at pipeline creation, and generalized int8 coopmat MMQ
+  remains slower than scalar packed-dot/F16 WMMA plus staging barriers. Matching llama.cpp
+  prompt eval on Strix Halo remains blocked by tail architecture; fused last-token prefill
+  is implemented and validated, but prompt-cache server fusion is blocked by the checkpoint
+  boundary at `ids.size-1`.
+- **Correctness and parity.** Fused ordinary path vs old ordinary path on the 312-token
+  parity prompt at batch768: relative L2 0.0135552, max 0.165033, top1 9419 both, top20
+  overlap 19/20. Full-model greedy outputs remained identical across hello13/short20/
+  medium170/long620 at limits 12 and 64 for ordinary and MTP. MTP acceptance counts stayed
+  unchanged. Real prompt-cache check emitted identical greedy text and retained cached
+  prefix reuse (169/619 cached tokens on repeat requests).
+- **Tests.** Full `rake test` passes: 35 Qwen35 runs / 388 assertions, 9 PromptCache runs /
+  79 assertions, 5 speculative runs / 32 assertions, 15 server runs / 139 assertions, 5
+  sampling runs / 48 assertions, plus native/looped/phase/workspace suites. Added Qwen35
+  tests for completion full tail schedules and `full_mode_for` mappings, full tail attention/
+  FFN labels, MtpPrefillGraph skipping full schedules, and `Graph#record_last_prompt_head`
+  lane link and extra-input upload. Native extension rebuilt with `Compute.rebegin_prompt`.
