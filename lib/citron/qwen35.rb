@@ -112,6 +112,7 @@ module Citron
     end
 
     def prompt_operations
+      return @dispatches if @full_last_layer_prompt
       return @cache_only_prompt if @cache_only_prompt && !@saving_prefix && !@mtp
       return short_operations if @batch<=8 && !@split_ffn
       @dispatches
@@ -257,11 +258,35 @@ module Citron
   end
 
   class Qwen35CompletionGraph < Qwen35PromptGraph
+    def full_mode_for(width) = @full_modes&.[](width)
+
     private
 
     def build_prompt_schedule
       super
       build_tail_schedules { super }
+      build_full_last_layer_schedules
+    end
+
+    def build_full_last_layer_schedules
+      return unless @cache_only_prompt
+      full = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
+      @full_last_layer_prompt = true
+      @full_modes = {}
+      @full_tails = {}
+      @full_modes[@batch] = 2
+      Graph.instance_method(:build_prompt_schedule).bind_call(self)
+      @full_tails[2] = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
+      @tail_modes.each_with_index do |(width,_mode),i|
+        @batch = width
+        @expert_order = nil
+        Graph.instance_method(:build_prompt_schedule).bind_call(self)
+        mode = 3 + i
+        @full_modes[width] = mode
+        @full_tails[mode] = [width,@prompt_base,@prompt_params,@prompt_dispatches]
+      end
+      @full_last_layer_prompt = false
+      @batch,@prompt_base,@prompt_params,@prompt_dispatches = full
     end
   end
 

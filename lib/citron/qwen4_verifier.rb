@@ -431,6 +431,25 @@ module Citron
       forward([id],0,true).first
     end
 
+    # Compute logits for the last prompt row from the final prefill batch's
+    # trunk output lane without repeating the trunk decode.
+    def last_prompt_logits(width, id, penalty_history: nil)
+      graph, ctx, arena = @active.last
+      trunk, trunk_ctx, _ = @active[-2]
+      plain = @images ? Images.plain([id]) : [id]
+      if @penalty_history
+        history = penalty_history || @penalty_history
+        @penalty_history = graph.write_penalty_history(arena, history, plain)
+      end
+      if @langfix_phase
+        graph.write_langfix_phase(arena, @langfix_phase, plain)
+      end
+      graph.record_last_prompt_head(ctx, [trunk_ctx, trunk.output], width-1)
+      Compute.check(Compute.run_chain([ctx], 1, 1))
+      bytes = @candidates*8
+      arena[graph.output*4, bytes]
+    end
+
     # Read the complete vocabulary after a scalar step for parity checks.
     def audit_logits
       graph,ctx,arena = @active.last

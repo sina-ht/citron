@@ -171,6 +171,19 @@ module Citron
       end
     end
 
+    # Record scalar logits for the last prompt row from a preceding group's
+    # prompt output lane. The head graph's prompt command buffer is replaced
+    # because the lane depends on the final prefill batch width.
+    def record_last_prompt_head(ctx, previous, lane)
+      Compute.check(Compute.rebegin_prompt(ctx))
+      Compute.link(ctx, previous.first, @input * 4, (previous.last + lane * @emb) * 4, input_width * 4)
+      inputs = [[@position*4,4]] + extra_inputs.map { |addr,words| [addr*4,words*4] }
+      Compute.inputs(ctx, inputs)
+      record_scalar_grids(ctx)
+      Compute.output(ctx, @output * 4, @output_size * 4)
+      Compute.check(Compute.finish(ctx))
+    end
+
     def gpu_times(ctx)
       buf = "\0" * (8 * @dispatches.size)
       count = Compute.last_times(ctx, buf, @dispatches.size)

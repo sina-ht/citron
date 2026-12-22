@@ -709,6 +709,24 @@ int citron_begin_prompt(Compute *c) {
     return rc;
 }
 
+// Replace the prompt schedule with a fresh recording, preserving the decode
+// schedule and freeing the old prompt command buffer. Used for the head graph's
+// scalar logits of a last prompt row whose lane varies per prompt.
+int citron_rebegin_prompt(Compute *c) {
+    if (!c->decode_cmd) c->decode_cmd = c->cmd;
+    if (c->prompt_cmd) vkFreeCommandBuffers(c->device, c->commands, 1, &c->prompt_cmd);
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->prompt_cmd);
+    if (rc != VK_SUCCESS) return rc;
+    c->cmd = c->prompt_cmd;
+    c->recording_mode = 1;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    rc = vkBeginCommandBuffer(c->cmd, &begin);
+    if (rc == VK_SUCCESS && c->profile_mode == 1 && c->timers) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    return rc;
+}
+
 // Extra reusable schedules share the resident arena (verification widths and
 // state copies). Each chain submission selects the same slot in every group.
 int citron_begin_extra(Compute *c, unsigned slot) {

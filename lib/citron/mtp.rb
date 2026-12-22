@@ -88,6 +88,12 @@ module Citron
       extra = {1=>9, 2=>2, 3=>3, 4=>4, 5=>5, 6=>6, 7=>7, 8=>8}
       (modes + extra.map { |width,mode| [width,mode] }).uniq(&:first).sort_by { |width,_| -width }
     end
+
+    private
+
+    # The draft prefill graph only stages K/V rows; it never needs the full
+    # last-layer prompt schedule for logits.
+    def build_full_last_layer_schedules; end
   end
 
   class MtpDecodeGraph < MtpGraph

@@ -103,7 +103,7 @@ module Citron
       layers = ModelSupport.layers(model)
       embedding_class = ModelSupport.embedding_class(model)
       embedding = embedding_class.new(model)
-      graphs = ModelSupport.completion_graph_class(model).groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
+      graphs = ModelSupport.completion_graph_class(model).groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size,prompt_cache_layer:layers-1)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
@@ -123,72 +123,114 @@ module Citron
         widths = [[batch,1]] + graphs.first.tail_modes
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
+        trunk_count = active.size - 1
+        last_width = nil
         widths.each do |width, mode|
-          while width > 1 && pos+width < ids.size
+          while width > 1 && pos+width <= ids.size
             embedding.write_inputs(active,ids.slice(pos,width))
             positions = (pos...pos+width).to_a.pack('L<*')
             active[0...-1].each do |g,_,arena|
               arena[g.position*4,positions.bytesize] = positions
             end
             embedding_class.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
-            Compute.check(Compute.run_chain(chain,active.size-1,mode))
+            final = pos+width == ids.size
+            if final && (full_mode = active[trunk_count-1][0].full_mode_for(width))
+              Compute.check(Compute.run_chain(chain, trunk_count-1, mode)) if trunk_count > 1
+              Compute.check(Compute.run_chain([chain[trunk_count-1]], 1, full_mode))
+            else
+              Compute.check(Compute.run_chain(chain, trunk_count, mode))
+            end
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
             pos += width
+            last_width = width
           end
           if mode == 1 && ENV['CITRON_PROFILE_PROMPT'] && pos > 0
             report_gpu_times(collect_gpu_times(active[0...-1], :prompt_times), 'last batch')
             report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
           end
         end
-        id = ids[pos]
+        fused = pos == ids.size
+        prefill_seconds = clock-prompt_start if fused
         history = ids.last(Sampling::HISTORY+1)[0...-1] if sampling.penalties?
         first = last = nil
         decode_times = Hash.new(0.0) if ENV['CITRON_PROFILE'] == 'decode'
         profiled_steps = 0
-        loop do
-          prefill_seconds = clock-prompt_start if pos == ids.size-1
-          embedding.write_inputs(active,[id])
-          position = [pos].pack('L<')
-          active.each do |g,_,arena|
-            arena[g.position*4,4] = position
+        id = nil
+        if fused
+          last_id = ids.last
+          head_graph, head_ctx, head_arena = active.last
+          plain = [last_id]
+          head_graph.write_langfix_phase(head_arena, phase, plain) if phase
+          history = head_graph.write_penalty_history(head_arena, history, plain) if history
+          previous = [active[trunk_count-1][1], active[trunk_count-1][0].output]
+          head_graph.record_last_prompt_head(head_ctx, previous, last_width - 1)
+          Compute.check(Compute.run_chain([head_ctx], 1, 1))
+          prompt_eval_seconds = clock-prompt_start
+          addr = head_graph.output*4
+          if greedy
+            token = head_arena[addr,4].unpack1('L<')
+          else
+            row = head_arena[addr,8*top_k]
+            token = sampling.sample(row,rng)
           end
-          embedding_class.write_rope(active,rope.append([id]))
-          pos += 1
-          graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
-          if history && pos >= ids.size
-            history = graphs.last.write_penalty_history(active.last.last, history, [id])
+          unless Vocab.eog?(vocab,token)
+            yield token
+            sampling = sampling.after_token(token)
+            last = clock
+            first ||= last
+            generated += 1
+            id = token unless generated == limit
           end
-          Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
-          prompt_eval_seconds = clock-prompt_start if pos == ids.size
-          if pos < ids.size
-            id = ids[pos]
-            next
-          end
-          if decode_times && generated.between?(1,32)
-            collect_gpu_times(active, :gpu_times, decode_times)
-            profiled_steps += 1
-            if (path = ENV['CITRON_PROFILE_TICKS'])
-              File.open(path, generated == 1 ? 'w' : 'a') do |f|
-                active.each_with_index do |(g,ctx,_),group|
-                  g.gpu_ticks(ctx).each { |label,a,b| f.puts [generated,group,label,'%.0f' % a,'%.0f' % b].join("\t") }
+        else
+          id = ids[pos]
+        end
+        if id
+          loop do
+            prefill_seconds = clock-prompt_start if pos == ids.size-1 && !fused
+            embedding.write_inputs(active,[id])
+            position = [pos].pack('L<')
+            active.each do |g,_,arena|
+              arena[g.position*4,4] = position
+            end
+            embedding_class.write_rope(active,rope.append([id]))
+            pos += 1
+            graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
+            if history && pos >= ids.size
+              history = graphs.last.write_penalty_history(active.last.last, history, [id])
+            end
+            Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
+            prompt_eval_seconds = clock-prompt_start if pos == ids.size && !fused
+            if pos < ids.size
+              id = ids[pos]
+              next
+            end
+            if decode_times && generated.between?(1,32)
+              collect_gpu_times(active, :gpu_times, decode_times)
+              profiled_steps += 1
+              if (path = ENV['CITRON_PROFILE_TICKS'])
+                File.open(path, generated == 1 ? 'w' : 'a') do |f|
+                  active.each_with_index do |(g,ctx,_),group|
+                    g.gpu_ticks(ctx).each { |label,a,b| f.puts [generated,group,label,'%.0f' % a,'%.0f' % b].join("\t") }
+                  end
                 end
               end
             end
+            addr = graphs.last.output*4
+            if greedy
+              token = active.last.last[addr,4].unpack1('L<')
+            else
+              row = active.last.last[addr,8*top_k]
+              token = sampling.sample(row,rng)
+            end
+            break if Vocab.eog?(vocab,token)
+            yield token
+            sampling = sampling.after_token(token)
+            last = clock
+            first ||= last
+            generated += 1
+            break if generated == limit
+            id = token
           end
-          addr = graphs.last.output*4
-          if greedy
-            id = active.last.last[addr,4].unpack1('L<')
-          else
-            row = active.last.last[addr,8*top_k]
-            id = sampling.sample(row,rng)
-          end
-          break if Vocab.eog?(vocab,id)
-          yield id
-          sampling = sampling.after_token(id)
-          last = clock
-          first ||= last
-          generated += 1
-          break if generated == limit
         end
         if profiled_steps.positive?
           report_gpu_times(decode_times.transform_values { |total| total/profiled_steps }, "mean of #{profiled_steps} decode steps")
@@ -197,8 +239,9 @@ module Citron
         end
         warn 'generated %d tokens' % generated
         if ids.size > 1
+          prefill_tokens = fused ? ids.size : ids.size-1
           warn 'prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)' %
-            [ids.size-1,batch,prefill_seconds,(ids.size-1)/prefill_seconds]
+            [prefill_tokens,batch,prefill_seconds,prefill_tokens/prefill_seconds]
         end
         warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size,prompt_eval_seconds,ids.size/prompt_eval_seconds]
         warn 'first token %.3f s from ready' % (first-ready) if first
@@ -265,20 +308,22 @@ module Citron
       rng, draft_rng = Random.new(seed), Random.new(seed ^ 0x85ebca6b)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : nil
+      history = ids.last(Sampling::HISTORY+1)[0...-1] if sampling.penalties?
       Qwen4Verifier.open(model, capacity, gpu_index: gpu_index, langfix: langfix, candidates: candidates, sampling: sampling,
-                         taps: [], looped: looped, batch: batch, device_features: false, prompt_tokens: ids.size-1, mtp: true) do |v|
-        drafter = MtpDrafter.new(model, capacity, batch, ids.size-1, gpu_index: gpu_index, lifetime: lifetime,
+                         taps: [], looped: looped, batch: batch, device_features: false, prompt_tokens: ids.size, mtp: true) do |v|
+        drafter = MtpDrafter.new(model, capacity, batch, ids.size, gpu_index: gpu_index, lifetime: lifetime,
                                  width: width, parent: v.parent_context, candidates: candidates)
         warn "#{v.device}, MTP width #{width}"
         start = clock
-        v.prefill(ids[0...-1]) do |pos, n|
+        final_width = nil
+        v.prefill(ids) do |pos, n|
           drafter.process_prefill_batch(pos, ids.slice(pos, n), v.hidden_rows(n))
+          final_width = n if pos + n == ids.size
         end
         prefill_seconds = clock - start
-        boundary = ids.size - 1
-        drafter.process_last_prompt(boundary, ids.last)
-        first_row = v.step(ids.last)
-        drafter.set_pending(v.hidden_rows(1))
+        raise 'final prompt batch missing' unless final_width
+        v.langfix_phase = LangFixPhase.new(vocab,ids) if langfix
+        first_row = v.last_prompt_logits(final_width, ids.last, penalty_history: history)
         prompt_eval_seconds = clock - start
         anchor = sampling.sample(first_row, rng)
         first = clock
@@ -286,7 +331,7 @@ module Citron
                                                                           sampling, rng, draft_rng, 0.0, adaptive) { |id| yield id }
         secs = clock - first
         warn "prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)" %
-          [ids.size-1, batch, prefill_seconds, (ids.size-1)/prefill_seconds] if ids.size > 1
+          [ids.size, batch, prefill_seconds, ids.size/prefill_seconds] if ids.size > 1
         warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size, prompt_eval_seconds, ids.size/prompt_eval_seconds]
         warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
           [ids.size, first-start, ids.size/(first-start), emitted, [emitted-1,0].max/secs]

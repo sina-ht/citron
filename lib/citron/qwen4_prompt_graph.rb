@@ -160,25 +160,31 @@ module Citron
     end
 
     def relocate_extra_schedules(resolve)
-      @tails&.each_value do |schedule|
-        schedule[2] = schedule[2].unpack('L*').map(&resolve).pack('L*')
-        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+      [@tails, @full_tails].compact.each do |schedules|
+        schedules.each_value do |schedule|
+          schedule[2] = schedule[2].unpack('L*').map(&resolve).pack('L*')
+          schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+        end
       end
     end
 
     def upload_extra_parameters(arena)
       super
       @bridge_data&.each { |addr,data| arena[addr*4,data.bytesize] = data }
-      @tails&.each_value { |_,base,params,_| arena[base*4,params.bytesize] = params }
+      [@tails, @full_tails].compact.each do |schedules|
+        schedules.each_value { |_,base,params,_| arena[base*4,params.bytesize] = params }
+      end
     end
 
     def record_extra_schedules(ctx,previous,readback)
-      @tails&.each do |mode,(width,_,_,dispatches)|
-        Compute.check(Compute.begin_extra(ctx,mode-2))
-        record_prompt_rows(ctx,previous,width,dispatches)
-        record_aux_outputs(ctx,width)
-        Compute.output(ctx,@output*4,width*@output_size*4) if readback
-        Compute.check(Compute.finish(ctx))
+      [@tails, @full_tails].compact.each do |schedules|
+        schedules.each do |mode,(width,_,_,dispatches)|
+          Compute.check(Compute.begin_extra(ctx,mode-2))
+          record_prompt_rows(ctx,previous,width,dispatches)
+          record_aux_outputs(ctx,width)
+          Compute.output(ctx,@output*4,width*@output_size*4) if readback
+          Compute.check(Compute.finish(ctx))
+        end
       end
     end
 
@@ -248,7 +254,7 @@ module Citron
         masks[id] = [0xffff ^ shared, shared]
       end
       @dispatches.each { |op| bind.call(op,op[2]) }
-      schedules = [@prompt_dispatches,*(@tails || {}).values.map(&:last),*(@verify || {}).values.map(&:last)]
+      schedules = [@prompt_dispatches,*(@tails || {}).values.map(&:last),*(@full_tails || {}).values.map(&:last),*(@verify || {}).values.map(&:last)]
       schedules.compact.each do |schedule|
         schedule.each { |op| bind.call(op,op[1].unpack('L16')) }
       end
@@ -273,6 +279,8 @@ module Citron
   end
 
   class Qwen4CompletionGraph < Qwen4PromptGraph
+    def full_mode_for(width) = @full_modes&.[](width)
+
     private
 
     def pinned_temporaries
@@ -287,6 +295,28 @@ module Citron
     def build_prompt_schedule
       super
       build_tail_schedules { super }
+      build_full_last_layer_schedules
+    end
+
+    def build_full_last_layer_schedules
+      return unless @cache_only_prompt
+      full = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
+      @full_last_layer_prompt = true
+      @full_modes = {}
+      @full_tails = {}
+      @full_modes[@batch] = 2
+      Graph.instance_method(:build_prompt_schedule).bind_call(self)
+      @full_tails[2] = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
+      @tail_modes.each_with_index do |(width,_mode),i|
+        @batch = width
+        @expert_order = nil
+        Graph.instance_method(:build_prompt_schedule).bind_call(self)
+        mode = 3 + i
+        @full_modes[width] = mode
+        @full_tails[mode] = [width,@prompt_base,@prompt_params,@prompt_dispatches]
+      end
+      @full_last_layer_prompt = false
+      @batch,@prompt_base,@prompt_params,@prompt_dispatches = full
     end
   end
 end

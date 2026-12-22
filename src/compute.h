@@ -32,6 +32,7 @@ int citron_last_ticks(Compute *c, double *ns, uint32_t capacity);
 int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src);
 void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes);
 int citron_begin_prompt(Compute *c);
+int citron_rebegin_prompt(Compute *c);
 int citron_begin_extra(Compute *c, unsigned slot);
 void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count);
 int citron_run_chain(Compute **groups, uint32_t count, int mode);

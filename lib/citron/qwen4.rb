@@ -440,6 +440,7 @@ module Citron
     end
 
     def prompt_operations
+      return @dispatches if @full_last_layer_prompt
       return short_operations if @batch<=8 && !@split_ffn
       return @cache_only_prompt if @cache_only_prompt && !@saving_prefix
       super

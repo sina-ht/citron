@@ -170,6 +170,10 @@ static VALUE r_begin_prompt(VALUE self, VALUE ctx) {
     return INT2NUM(citron_begin_prompt(gpu(ctx)));
 }
 
+static VALUE r_rebegin_prompt(VALUE self, VALUE ctx) {
+    return INT2NUM(citron_rebegin_prompt(gpu(ctx)));
+}
+
 static VALUE r_begin_extra(VALUE self, VALUE ctx, VALUE mode) {
     return INT2NUM(citron_begin_extra(gpu(ctx), NUM2UINT(mode)));
 }
@@ -316,6 +320,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);
     rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 1);
+    rb_define_singleton_method(mod, "rebegin_prompt", r_rebegin_prompt, 1);
     rb_define_singleton_method(mod, "begin_extra", r_begin_extra, 2);
     rb_define_singleton_method(mod, "run_draft", r_run_draft, 2);
     rb_define_singleton_method(mod, "input", r_input, 3);

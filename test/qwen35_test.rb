@@ -451,12 +451,38 @@ class Qwen35Test < Minitest::Test
     tails32 = graph32.instance_variable_get(:@tails)
     assert_equal [20, 25, 26, 27], tails32.keys
     assert_equal [16, 8, 4, 2], tails32.values.map(&:first)
+    full32 = graph32.instance_variable_get(:@full_tails)
+    assert_equal [2, 3, 4, 5, 6], full32.keys
+    assert_equal [32, 16, 8, 4, 2], full32.values.map(&:first)
+    assert_equal 2, graph32.full_mode_for(32)
+    assert_equal 5, graph32.full_mode_for(4)
+    assert_equal 6, graph32.full_mode_for(2)
 
     graph768 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 768, prompt_tokens: 4095,
                                                  prompt_cache_layer: 63, checkpoints: false)
     tails768 = graph768.instance_variable_get(:@tails)
     assert_equal [28, 20, 25, 14, 27, 21, 29, 26], tails768.keys
     assert_equal [512, 128, 64, 32, 16, 8, 4, 2], tails768.values.map(&:first)
+    full768 = graph768.instance_variable_get(:@full_tails)
+    assert_equal [2, 3, 4, 5, 6, 7, 8, 9, 10], full768.keys
+    assert_equal [768, 512, 128, 64, 32, 16, 8, 4, 2], full768.values.map(&:first)
+    assert_equal 2, graph768.full_mode_for(768)
+    assert_equal 9, graph768.full_mode_for(4)
+    assert_equal 10, graph768.full_mode_for(2)
+  end
+
+  def test_completion_graph_full_tail_schedules_keep_last_layer_attention_and_ffn
+    model = fake_model
+    graph = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 32, prompt_tokens: 98,
+                                              prompt_cache_layer: 63, checkpoints: false)
+    cache_only = graph.instance_variable_get(:@tails).fetch(26).last
+    full = graph.instance_variable_get(:@full_tails).fetch(5).last
+    cache_labels = generic_labels(graph, cache_only)
+    full_labels = generic_labels(graph, full)
+    refute_includes cache_labels, 'attention_tile_prompt'
+    assert_includes full_labels, 'attention_tile_prompt'
+    assert_includes full_labels, 'decode_qwen4_prompt'
+    assert_includes full_labels, 'qwen4_verify4'
   end
 
   def test_verifier_graph_saves_pre_batch_history_and_verifies_rows
@@ -820,6 +846,7 @@ class Qwen35Test < Minitest::Test
     assert_includes widths, 2
     assert_includes widths, 8
     assert_equal 9, tails.find { |_, entry| entry.first == 1 }&.first
+    assert_nil graph.instance_variable_get(:@full_tails)
   end
 
   def test_qwen35_mtp_validation_and_width
@@ -839,5 +866,37 @@ class Qwen35Test < Minitest::Test
       assert_equal 1.0, sampling.for_generation(:vocab, [102, 101]).temperature
       assert_equal 1.0, sampling.for_generation(:vocab, [101]).temperature
     end
+  end
+
+  def test_last_prompt_head_links_final_lane_and_uploads_extra_inputs
+    model = fake_model
+    sampling = Citron::Sampling.new(reasoning: 'off', architecture: 'qwen35', temperature: 0, top_k: 1, presence_penalty: 1.0)
+    graph = Citron::Qwen35.new(model, [], 8192, logits: true, greedy: false, candidates: 0, sampling: sampling,
+                               batch: 1, checkpoints: false)
+    calls = []
+    Citron::Compute.stub(:rebegin_prompt, ->(_ctx) { 0 }) do
+      Citron::Compute.stub(:check, ->(_status) { }) do
+        Citron::Compute.stub(:link, ->(*args) { calls << [:link, *args] }) do
+          Citron::Compute.stub(:inputs, ->(_ctx, ranges) { calls << [:inputs, ranges] }) do
+            Citron::Compute.stub(:record_grid, ->(*args) { calls << [:grid, *args] }) do
+              Citron::Compute.stub(:record_grid_unjoined, ->(*args) { calls << [:grid_unjoined, *args] }) do
+                Citron::Compute.stub(:output, ->(*args) { calls << [:output, *args] }) do
+                  Citron::Compute.stub(:finish, ->(_ctx) { 0 }) do
+                    graph.record_last_prompt_head(:head_ctx, [:trunk_ctx, 1234], 3)
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    link = calls.find { |call| call.first == :link }
+    assert_equal [:link, :head_ctx, :trunk_ctx, graph.input*4, (1234 + 3*graph.emb)*4, graph.emb*4], link
+    inputs = calls.find { |call| call.first == :inputs }[1]
+    assert_equal [[graph.position*4, 4], [graph.instance_variable_get(:@penalty_input)*4, Citron::Sampling::HISTORY*4]], inputs
+    assert_equal [:output, :head_ctx, graph.output*4, graph.output_size*4], calls.find { |call| call.first == :output }
+    assert_equal [:grid, :head_ctx, 0, graph.instance_variable_get(:@dispatches).last[2].pack('L16'), 1, 1, 1], calls.find { |call| call.first == :grid && call[3].unpack1('L') == 42 }
+    assert_equal 4, calls.count { |call| call.first == :grid || call.first == :grid_unjoined }
   end
 end
