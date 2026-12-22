@@ -643,6 +643,33 @@ module Citron
           return
         end
         rows = weight_rows(args[4]) || args[9]
+        # Widths not divisible by 8 use a partial window so each weight block is
+        # read once per row tile instead of once per token. Width 24 keeps the
+        # 8-token tile, which is faster than partial32 (e.g. ffn_down 0.604 vs
+        # 0.774 ms).
+        if @batch.between?(3,31) && @batch%8 != 0 &&
+           (first & 255) >= 32 && (second.zero? || (second & 255) >= 32) &&
+           args[3] >= 1024 && rows >= 512
+          shader = @batch <= 8 ? 'qwen4_verify_partial' : @batch <= 16 ? 'qwen4_verify_partial16' : 'qwen4_verify_partial32'
+          params = args.dup
+          params[14] = @batch
+          @prompt_dispatches << [prompt_kernel(shader,[first,second]),params.pack('L16'),groups,1]
+          return
+        end
+        # Fused gate+up tails reuse both weight blocks across 16 tokens.
+        if [64,128].include?(@batch) && @batch%16 == 0 &&
+           (first & 255) == TILES.fetch('Q8_0').first &&
+           (second & 255) == TILES.fetch('Q8_0').first && args[5].nonzero? &&
+           args[3] >= 1024 && args[3] != 2048 && args[3] != 4096 && rows >= 512
+          @prompt_dispatches << [prompt_kernel('qwen4_projection_fused16',[first,second]),args.pack('L16'),rows/4,@batch/16]
+          return
+        end
+        # 16-token scalar tiles beat WMMA and 32-token tiles on aligned tails.
+        if @batch.between?(16,128) && @batch%16 == 0 && (first & 255) >= 32 && second.zero? &&
+           args[3] >= 1024 && args[3] != 2048 && args[3] != 4096 && rows >= 512
+          @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),args.pack('L16'),(groups+1)/2,@batch/16]
+          return
+        end
         if @batch >= 256 && (@batch%128).zero? &&
            (first & 255) == TILES.fetch('Q8_0').first &&
            (second & 255) == TILES.fetch('Q8_0').first && args[5].nonzero? &&
