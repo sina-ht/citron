@@ -960,3 +960,42 @@ This pass checked the remaining feasible candidates and documented why they were
 - **Server fusion blocker.** Prompt-cache/server fusion remains blocked by checkpoint at
   `ids.size-1`; scalar decode last token ~142 ms; verify-width fusion costs ~142 ms vs scalar
   decode ~139 ms.
+
+### 11.7 Selective partial dense WMMA tails and rejected arbitrary-width rewrite (Strix Halo)
+
+This pass tested architecture-level partial WMMA tails: `qwen4_dense_wmma.comp` gained a
+`batch` push-constant field and `PARTIAL_WINDOW` guards for activation loads/output writes,
+and partial variants were prototyped for dense256, fused128, projection_prompt, half-planes
+prompt, and cooperative-matrix prompt attention.
+
+- **Partial WMMA standalone benchmark mixed.** Width170 dense256 won ffn_down 2.679→2.586 ms
+  and attn_output 0.840→0.812, but fused gate+up lost 5.173→6.822; width312 lost dense/fused
+  (ffn_down 3.361→4.239, attn_output 1.103→2.505); width620 dense256 won ffn_down 5.644→5.232
+  and attn_qkv 3.400→3.125, lost attn_output 1.831→1.978, fused won 12.565→9.897; width640
+  dense256 won ffn_down 5.889→5.216, attn_qkv 3.512→3.108, attn_output 2.187→1.803; width700
+  dense256 won ffn_down 6.997→5.284, attn_qkv 4.074→3.066, attn_output 2.503→2.003, fused
+  slight win 12.762→12.568; width384 dense lost (ffn_down 3.729→4.185), fused slight win;
+  width108 dense lost, fused slight win; widths64/32/20 lost all. Padded compute and FP16 WMMA
+  rounding explain losses at small widths.
+- **Arbitrary-width single tail rejected.** Returning `[[remainder,20]]` for remainders ≥512
+  and adding partial projection/half-plane/attention variants made full-graph tails slower:
+  ordinary prompt620 baseline 1.84 s / 335.2 t/s vs partial 2.29 s / 270.4 t/s (after partial
+  matrix attention); prompt639 baseline 2.02 s / 315.7 vs partial 2.33 s / 273.5; prompt699
+  baseline 2.08 s / 335.5 vs partial 2.55 s / 274. The projection wins did not offset the
+  arbitrary-width tail graph losing aligned chunk decomposition and scalar-tail kernels; even
+  partial matrix attention did not recover baseline throughput. Parity long620 relL2 0.0477
+  max 0.652, top1 unchanged, top20 overlap 19. Reverted arbitrary tail modes, partial fused128,
+  partial projection/half-plane prompt, and partial prompt attention.
+- **Selective partial dense256 selected.** Widths divisible by 128 but not 256 keep the matrix
+  attention path and aligned 16/32 projection paths; only dense Q8_0 projections use a partial
+  256-token tile (`@batch>=512 && @batch%128==0 && @batch%256!=0`). Prompt640 baseline without
+  partial dense256 1.643 s / 390.2 t/s vs selective 1.581 s / 404.8 t/s (~62 ms faster);
+  prompt700 baseline chunks640+32+28 without partial dense256 2.095 s / 334.2 vs selective
+  2.049 s / 341.6 (~46 ms faster). Parity prompt640 relL2 0.0364 max 0.494 top1 unchanged
+  top20 overlap 19; prompt700 relL2 0.0437 max 0.557 top1 unchanged top20 overlap 20.
+  Ordinary CLI long620 remains 1.847–1.851 s / 335.0–335.6 t/s; hello 65.4, short 82.0,
+  medium 203.2. Added `build/qwen4_dense_wmma256_partial.spv` and workspace variant, matrix
+  kernel registration, and a Qwen35 test for the 128-aligned tail schedule.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  10 / 87, Qwen35 41 / 453, sampling 5 / 48, server 15 / 139, speculative 5 / 32, workspace
+  3 / 7.
