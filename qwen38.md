@@ -908,6 +908,13 @@ This pass checked the remaining feasible candidates and documented why they were
   ms vs plain reuse 43.9 ms, verify4 wall ~141.4–141.6 vs 141.25, and CLI ordinary/MTP prompt
   eval mixed/slower (ordinary hello 65.2 vs 65.5, short 81.7 vs 82.5, medium 202.9 vs 204.2;
   MTP hello 62.5 vs 64.0, medium 194.2 vs 196.6). Reverted; no BF16_RAW scheduled.
+- **Batch1 partial tile8/16 rejected.** Standalone output F16 b1 tile1 average 11.676 ms vs
+  tile8 11.268 vs tile16 11.383; output BF16_RAW b1 tile1 11.256 vs tile8 11.315 vs tile16
+  11.241; attn_q F16 b1 tile1 0.564 vs tile8/16 0.562; Q8_0 batch1 ffn gate+up tile1 0.909 vs
+  tile8 0.918 vs tile16 0.908, ffn_down 0.450 vs 0.448 vs 0.450, attn_qkv 0.283 vs 0.278 vs
+  0.285, ssm_out 0.073 vs 0.087 vs 0.079, attn_output 0.072 vs 0.078 vs 0.085. Actual
+  scalar-partial profile propose width4 45.343–46.631 ms vs baseline 44.761–45.296 ms,
+  prefill+head 0.861–0.874 vs baseline 0.866–0.867. The selective schedule was reverted.
 - **MTP acceptance/proposal comparison.** Citron medium64 22 rounds, 43/66 accepted, 2.864
   emitted/round; HIP llama.cpp medium64 43/59 accepted, mean len 3.15; Vulkan debug medium64
   draft63 accepted42, mean len3.00, predicted 4124.24 ms/64 = 15.28 t/s. Vulkan warm MTP64
