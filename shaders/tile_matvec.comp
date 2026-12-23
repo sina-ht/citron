@@ -61,8 +61,40 @@ void main() {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
 #if TOKEN_TILE > 1
         QuantBlock a,b;
-        if((first_format&255u)>=32) load_quant_block(first,(first_format&255u)-32,index,a);
+        vec2 plain_a[16],plain_b[16];
+        uint first_fmt=first_format&255u,second_fmt=second_format&255u;
+        bool plain_first=(first_fmt==F16 || first_fmt==F16_PLANES || first_fmt==BF16_RAW);
+        bool plain_second=(second_format!=0 && (second_fmt==F16 || second_fmt==F16_PLANES || second_fmt==BF16_RAW));
+        if(first_fmt>=32) load_quant_block(first,first_fmt-32,index,a);
+        else if(plain_first) {
+            if(first_fmt==BF16_RAW) {
+                uint start=first+(row*p.cols+col)/2;
+                [[unroll]] for(uint j=0;j<16;j++) {
+                    uint word=w[start+j];
+                    plain_a[j]=uintBitsToFloat(uvec2(word<<16,word&0xffff0000u));
+                }
+            } else {
+                uint blockidx=row*(p.cols/32)+col/32;
+                uint base=first+(first_fmt==F16 ? blockidx*16 : blockidx/32*512+blockidx%32);
+                uint stride=first_fmt==F16 ? 1 : 32;
+                [[unroll]] for(uint j=0;j<16;j++) plain_a[j]=unpackHalf2x16(w[base+j*stride]);
+            }
+        }
         if(second_format>=32) load_quant_block(second,second_format-32,index,b);
+        else if(plain_second) {
+            if(second_fmt==BF16_RAW) {
+                uint start=second+(row*p.cols+col)/2;
+                [[unroll]] for(uint j=0;j<16;j++) {
+                    uint word=w[start+j];
+                    plain_b[j]=uintBitsToFloat(uvec2(word<<16,word&0xffff0000u));
+                }
+            } else {
+                uint blockidx=row*(p.cols/32)+col/32;
+                uint base=second+(second_fmt==F16 ? blockidx*16 : blockidx/32*512+blockidx%32);
+                uint stride=second_fmt==F16 ? 1 : 32;
+                [[unroll]] for(uint j=0;j<16;j++) plain_b[j]=unpackHalf2x16(w[base+j*stride]);
+            }
+        }
 #endif
         [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
 #ifdef PARTIAL_WINDOW
@@ -82,13 +114,23 @@ void main() {
             uint q=p.qx+(input_row*blocks+col/32)*10;
             float scale=uintBitsToFloat(w[q]);
 #if TOKEN_TILE > 1
-            if((first_format&255u)>=32) sum[t].x+=quant_dot(a,(first_format&255u)-32,q,scale);
-            else
+            if(first_fmt>=32) sum[t].x+=quant_dot(a,first_fmt-32,q,scale);
+            else if(plain_first) {
+                float plain=0;
+                [[unroll]] for(uint j=0;j<16;j++)
+                    plain+=dot(plain_a[j],uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1])));
+                sum[t].x+=plain;
+            } else
 #endif
                 sum[t].x+=block_dot(first,first_format&255u,row,col,packed_lane,tile,q,scale);
 #if TOKEN_TILE > 1
             if(second_format>=32) sum[t].y+=quant_dot(b,second_format-32,q,scale);
-            else
+            else if(plain_second) {
+                float plain=0;
+                [[unroll]] for(uint j=0;j<16;j++)
+                    plain+=dot(plain_b[j],uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1])));
+                sum[t].y+=plain;
+            } else
 #endif
                 if(second_format!=0) sum[t].y+=block_dot(second,second_format,row,col,packed_lane,tile,q,scale);
         }

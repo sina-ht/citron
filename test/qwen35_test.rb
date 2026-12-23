@@ -457,6 +457,38 @@ class Qwen35Test < Minitest::Test
                  Citron::Qwen35PromptGraph.tail_modes(32, 13)
   end
 
+  def test_cached_tail_modes_combine_progressive_and_dynamic_widths
+    assert_equal [[16, 20], [13, 14], [8, 25], [4, 26], [2, 27]],
+                 Citron::Qwen35PromptGraph.tail_modes(32, 13, dynamic: true, cached: true)
+    assert_equal [[256, 25], [128, 20], [64, 30], [32, 14], [16, 27], [9, 28], [8, 21], [4, 29], [2, 26]],
+                 Citron::Qwen35PromptGraph.tail_modes(512, 169, dynamic: true, cached: true)
+    assert_equal [[256, 25], [128, 20], [64, 30], [32, 14], [16, 27], [11, 28], [8, 21], [4, 29], [2, 26]],
+                 Citron::Qwen35PromptGraph.tail_modes(512, 619, dynamic: true, cached: true)
+    assert_equal [[512, 28], [128, 20], [64, 25], [32, 14], [16, 27], [10, 30], [8, 21], [4, 29], [2, 26]],
+                 Citron::Qwen35PromptGraph.tail_modes(768, 170, dynamic: true, cached: true)
+    assert_equal [[512, 28], [128, 20], [64, 25], [32, 14], [16, 27], [11, 30], [8, 21], [4, 29], [2, 26]],
+                 Citron::Qwen35PromptGraph.tail_modes(768, 619, dynamic: true, cached: true)
+    reserved = Citron::PromptGraph::ClassMethods::RESERVED_MODES
+    [32, 512, 768].each do |batch|
+      modes = Citron::Qwen35PromptGraph.tail_modes(batch, batch + 1, dynamic: true, cached: true)
+      widths, slots = modes.transpose
+      assert_equal widths.uniq.sort.reverse, widths
+      assert_equal slots.uniq, slots
+      assert_empty slots & reserved
+      assert_empty slots & [Citron::Compute::SAVE_STATE, Citron::Compute::LOAD_STATE]
+      assert slots.all? { |mode| mode.between?(2, 41) }
+    end
+  end
+
+  def test_mtp_cached_tail_modes_include_draft_widths_and_dynamic_remainders
+    assert_equal [[256, 25], [128, 20], [64, 30], [32, 14], [16, 27], [9, 28], [8, 21],
+                  [7, 7], [6, 6], [5, 5], [4, 29], [3, 3], [2, 26], [1, 9]],
+                 Citron::MtpPrefillGraph.tail_modes(512, 169, dynamic: true, cached: true)
+    assert_equal [[256, 25], [128, 20], [64, 30], [32, 14], [16, 27], [11, 28], [8, 21],
+                  [7, 7], [6, 6], [5, 5], [4, 29], [3, 3], [2, 26], [1, 9]],
+                 Citron::MtpPrefillGraph.tail_modes(512, 619, dynamic: true, cached: true)
+  end
+
   def test_dynamic_completion_graph_builds_full_tail_schedules
     model = fake_model
     graph32 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 32, prompt_tokens: 13,
@@ -478,6 +510,29 @@ class Qwen35Test < Minitest::Test
     assert_equal [2, 3, 4, 5, 6], full768.keys
     assert_equal [768, 128, 64, 32, 10], full768.values.map(&:first)
     assert_equal 6, graph768.full_mode_for(10)
+  end
+
+  def test_cached_dynamic_completion_graph_builds_combined_full_tail_schedules
+    model = fake_model
+    graph768 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 768, prompt_tokens: 170,
+                                                 prompt_cache_layer: 63, checkpoints: false,
+                                                 dynamic_tails: true, cached_tails: true)
+    tails768 = graph768.instance_variable_get(:@tails)
+    assert_equal [28, 20, 25, 14, 27, 30, 21, 29, 26], tails768.keys
+    assert_equal [512, 128, 64, 32, 16, 10, 8, 4, 2], tails768.values.map(&:first)
+    full768 = graph768.instance_variable_get(:@full_tails)
+    assert_equal [2, 3, 4, 5, 6, 7, 8, 9, 10, 11], full768.keys
+    assert_equal [768, 512, 128, 64, 32, 16, 10, 8, 4, 2], full768.values.map(&:first)
+    assert_equal 8, graph768.full_mode_for(10)
+    assert_equal 11, graph768.full_mode_for(2)
+
+    graph512 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 512, prompt_tokens: 169,
+                                                 prompt_cache_layer: 63, checkpoints: false,
+                                                 dynamic_tails: true, cached_tails: true)
+    tails512 = graph512.instance_variable_get(:@tails)
+    assert_equal [25, 20, 30, 14, 27, 28, 21, 29, 26], tails512.keys
+    assert_equal [256, 128, 64, 32, 16, 9, 8, 4, 2], tails512.values.map(&:first)
+    assert_equal 8, graph512.full_mode_for(9)
   end
 
   def test_completion_graph_builds_tail_schedules_for_cached_widths

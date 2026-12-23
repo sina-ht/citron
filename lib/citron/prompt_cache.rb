@@ -123,20 +123,22 @@ module Citron
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
+      dynamic_tails = ModelSupport.qwen35?(@model)
       if @mtp
         Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                            taps:[],batch:batch,ordinary:false,looped:@looped,device_features:true,lifetime:@lifetime,
-                           prompt_tokens:prompt_tokens,mtp:true) do |target|
+                           prompt_tokens:prompt_tokens,mtp:true,dynamic_tails:dynamic_tails,cached_tails:true) do |target|
           @target = target
           target.images = @images if @images
           @drafter = MtpDrafter.new(@model,@capacity,batch,prompt_tokens,gpu_index:@gpu_index,lifetime:@lifetime,
-                                    width:@mtp_width,images:@images,parent:target.parent_context,candidates:candidates)
+                                    width:@mtp_width,images:@images,parent:target.parent_context,candidates:candidates,
+                                    dynamic_tails:dynamic_tails,cached_tails:true)
         end
       else
         draft = DraftGraph.new(@draft,8,target:@model) if @draft
         Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                            taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                           lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+                           lifetime:@lifetime,prompt_tokens:prompt_tokens,dynamic_tails:dynamic_tails,cached_tails:true) do |target|
           @target = target
           target.images = @images if @images
           draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }

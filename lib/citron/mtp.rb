@@ -83,10 +83,12 @@ module Citron
   end
 
   class MtpPrefillGraph < MtpGraph
-    def self.tail_modes(batch, tokens=nil, dynamic: false)
-      modes = Qwen35PromptGraph.tail_modes(batch, tokens, dynamic: dynamic)
+    def self.tail_modes(batch, tokens=nil, dynamic: false, cached: false)
+      modes = Qwen35PromptGraph.tail_modes(batch, tokens, dynamic: dynamic, cached: cached)
       extra = {1=>9, 2=>2, 3=>3, 4=>4, 5=>5, 6=>6, 7=>7, 8=>8}
-      (modes + extra.map { |width,mode| [width,mode] }).uniq(&:first).sort_by { |width,_| -width }
+      known = modes.to_h { |width,_mode| [width,true] }
+      extra.each { |width,mode| modes << [width,mode] unless known[width] }
+      modes.sort_by { |width,_mode| -width }
     end
 
     private
@@ -104,11 +106,12 @@ module Citron
   class MtpDrafter
     attr_reader :position
 
-    def initialize(model, capacity, batch, prompt_tokens, gpu_index: nil, lifetime: nil, width: 4, images: nil, parent: nil, candidates: 10, dynamic_tails: false)
+    def initialize(model, capacity, batch, prompt_tokens, gpu_index: nil, lifetime: nil, width: 4, images: nil, parent: nil, candidates: 10, dynamic_tails: false, cached_tails: false)
       @model, @capacity, @batch, @width, @images, @lifetime = model, capacity, batch, width, images, lifetime
       @emb = model.metadata.fetch('qwen35.embedding_length')
       @prefill_graph = MtpPrefillGraph.new(model, [64], capacity, batch: batch, prompt_tokens: prompt_tokens,
-                                          prompt_cache_layer: 64, logits: false, checkpoints: false, dynamic_tails: dynamic_tails)
+                                          prompt_cache_layer: 64, logits: false, checkpoints: false, dynamic_tails: dynamic_tails,
+                                          cached_tails: cached_tails)
       @prefill_graph.run(resident: true, gpu_index: gpu_index, readback: false, lifetime: lifetime, parent: parent) do |ctx, arena, _|
         @prefill_ctx, @prefill_arena = ctx, arena
       end

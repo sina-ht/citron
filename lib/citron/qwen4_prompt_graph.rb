@@ -80,7 +80,8 @@ module Citron
 
       # Record a full-size matrix schedule for the aligned part of a known
       # remainder. The final short schedule consumes real tokens only.
-      def tail_modes(batch, tokens=nil, dynamic: false)
+      def tail_modes(batch, tokens=nil, dynamic: false, cached: false)
+        return cached_tail_modes(batch,tokens,dynamic) if cached
         # A cached graph outlives its first prompt. Keep progressive tiles for
         # the two cached widths so later remainders do not fall back to width 1.
         unless dynamic
@@ -93,6 +94,42 @@ module Citron
         return modes unless batch == 4096 && tokens
         (modes + [[batch-128,25],[1024,26],[256,27]]).uniq(&:first).sort_by { |width,_| -width }
       end
+
+      # A cached graph must handle later remainders, so keep progressive tiles
+      # for arbitrary widths and add the first prompt's dynamic remainder widths.
+      # Tail modes avoid verifier modes (2..13, 15..19, 24) and host state
+      # transfer modes (22, 23); full last-layer schedules use modes 3..N+2.
+      CACHED_PROGRESSIVE = {
+        32 => [[16,20],[8,25],[4,26],[2,27]],
+        128 => [[64,30],[32,14],[16,27],[8,21],[4,29],[2,26]],
+        512 => [[256,25],[128,20],[64,30],[32,14],[16,27],[8,21],[4,29],[2,26]],
+        768 => [[512,28],[128,20],[64,25],[32,14],[16,27],[8,21],[4,29],[2,26]]
+      }.freeze
+      RESERVED_MODES = [2,3,4,5,6,7,8,9,10,11,12,13,15,16,17,18,19,22,23,24].freeze
+
+      def cached_tail_modes(batch, tokens, dynamic)
+        fixed = CACHED_PROGRESSIVE[batch]
+        return tail_modes(batch,tokens,dynamic:dynamic) unless fixed
+        modes = fixed.map(&:dup)
+        return modes unless dynamic
+        widths = []
+        bulk = tokens ? (tokens%batch)/128*128 : 0
+        short = tokens ? tokens%batch%32 : 0
+        widths << bulk if bulk > 1 && bulk < batch
+        widths << 64 if 64 > 1 && 64 < batch
+        widths << 32 if 32 > 1 && 32 < batch
+        widths << short if short > 1 && short < batch
+        widths.uniq!
+        known = modes.to_h { |width,_mode| [width,true] }
+        free = (14..41).select { |mode| !RESERVED_MODES.include?(mode) && !modes.any? { |_,m| m == mode } }
+        widths.each do |width|
+          next if known[width]
+          mode = free.shift
+          raise ArgumentError, "no free tail mode for width #{width}" unless mode
+          modes << [width,mode]
+        end
+        modes.sort_by { |width,_mode| -width }
+      end
     end
 
     def self.included(base)
@@ -102,8 +139,8 @@ module Citron
     attr_writer :reference
     attr_reader :scratch_bytes, :tail_modes
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,dynamic_tails:false,**options)
-      @tail_modes = self.class.tail_modes(batch,prompt_tokens,dynamic:dynamic_tails)
+    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,dynamic_tails:false,cached_tails:false,**options)
+      @tail_modes = self.class.tail_modes(batch,prompt_tokens,dynamic:dynamic_tails,cached:cached_tails)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?

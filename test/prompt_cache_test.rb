@@ -179,6 +179,35 @@ class PromptCacheTest < Minitest::Test
           cache.generate([1,2,3,4,5], 1, sampling:sampling, seed:1, reuse:true, key:nil) { |_| }
           assert_equal 1, open_kwargs[:candidates]
           assert_equal 1, draft_kwargs[:candidates]
+          assert_nil open_kwargs[:dynamic_tails]
+          assert_equal true, open_kwargs[:cached_tails]
+          assert_nil draft_kwargs[:dynamic_tails]
+          assert_equal true, draft_kwargs[:cached_tails]
+        end
+      end
+    end
+  ensure
+    cache.close
+  end
+
+  def test_qwen35_cached_bind_passes_dynamic_and_cached_tails
+    model = Struct.new(:metadata).new({'general.architecture'=>'qwen35','general.file_type'=>7})
+    cache = Citron::PromptCache.new(model,nil,32768,mtp:true,mtp_width:4)
+    draft = MtpDraft.new
+    open_kwargs = draft_kwargs = nil
+    open = ->(*, **kw, &ready) { open_kwargs = kw; ready.call(Target.new) }
+    decode = ->(_v,_drafter,_vocab,anchor,_limit,_capacity,_width,_sampling,_rng,_draft_rng,_confidence,_adaptive, &blk) do
+      blk.call(anchor)
+    end
+    sampling = Citron::Sampling.new(temperature:0, top_k:1)
+    Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::MtpDrafter.stub(:new, ->(*, **kw) { draft_kwargs = kw; draft }) do
+        Citron::Speculative.stub(:decode, decode) do
+          cache.generate([1,2,3,4,5], 1, sampling:sampling, seed:1, reuse:true, key:nil) { |_| }
+          assert_equal true, open_kwargs[:dynamic_tails]
+          assert_equal true, open_kwargs[:cached_tails]
+          assert_equal true, draft_kwargs[:dynamic_tails]
+          assert_equal true, draft_kwargs[:cached_tails]
         end
       end
     end
