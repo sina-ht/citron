@@ -920,6 +920,14 @@ This pass checked the remaining feasible candidates and documented why they were
   0.285, ssm_out 0.073 vs 0.087 vs 0.079, attn_output 0.072 vs 0.078 vs 0.085. Actual
   scalar-partial profile propose width4 45.343–46.631 ms vs baseline 44.761–45.296 ms,
   prefill+head 0.861–0.874 vs baseline 0.866–0.867. The selective schedule was reverted.
+- **Activation quantization parity experiment rejected.** Matching Vulkan llama.cpp's Q8_1
+  activation scale (FP16-rounded scale stored as FP32) and `round` instead of `roundEven`
+  changed MTP acceptance unpredictably. Default penalty 1.5 medium stayed 22 rounds / 43/66
+  accepted, but long worsened from 21 rounds / 44/63 to 22 rounds / 43/66. Penalty 0 medium
+  improved from 22 rounds / 42/66 to 20 rounds / 43/60 and long stayed 21 rounds / 43/63, but
+  penalty 0 greedy text changed. FP16 scale alone reproduced the same acceptance changes;
+  changing only the rounding mode did not add further change. Reverted; no quantization
+  parity change scheduled.
 - **MTP acceptance/proposal comparison.** Citron medium64 22 rounds, 43/66 accepted, 2.864
   emitted/round; HIP llama.cpp medium64 43/59 accepted, mean len 3.15; Vulkan debug medium64
   draft63 accepted42, mean len3.00, predicted 4124.24 ms/64 = 15.28 t/s. Vulkan warm MTP64
