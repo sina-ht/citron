@@ -920,6 +920,15 @@ This pass checked the remaining feasible candidates and documented why they were
   0.285, ssm_out 0.073 vs 0.087 vs 0.079, attn_output 0.072 vs 0.078 vs 0.085. Actual
   scalar-partial profile propose width4 45.343–46.631 ms vs baseline 44.761–45.296 ms,
   prefill+head 0.861–0.874 vs baseline 0.866–0.867. The selective schedule was reverted.
+- **Scalar output tile4 partial rejected.** Focused batch-1 output F16 averages: tile1
+  11.353 ms, tile2 partial 11.371, tile4 partial 11.246, tile8 partial 11.724; attn_q F16
+  tile1 0.565 vs tile4 partial 0.564. Actual MTP profile with tile4 partial output:
+  propose width4 46.492–46.634 ms vs baseline 44.761–45.296, prefill+head 0.874–0.879 vs
+  0.866–0.867. Reverted; scalar output remains tile1.
+- **Half-planes output head rejected.** Verify4 tile4 output averages: row-major F16
+  11.763 ms vs F16 planes 11.771 (first run), 11.278 vs 11.654 (second run). Batch-1 output
+  F16 row 11.197 vs F16 planes 11.815; batch-1 attn_q F16 row 0.565 vs planes 0.598.
+  Half-planes coalescing did not beat row-major F16 for these scalar/verify heads. Reverted.
 - **Activation quantization parity experiment rejected.** Matching Vulkan llama.cpp's Q8_1
   activation scale (FP16-rounded scale stored as FP32) and `round` instead of `roundEven`
   changed MTP acceptance unpredictably. Default penalty 1.5 medium stayed 22 rounds / 43/66
