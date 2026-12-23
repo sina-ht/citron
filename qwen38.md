@@ -830,3 +830,104 @@ progressive power-of-two tiles.
   79 assertions, 5 speculative runs / 32 assertions, 15 server runs / 139 assertions, 5
   sampling runs / 48 assertions, plus native/looped/phase/workspace suites. Added tests for
   dynamic tail modes at batch 32/768 and dynamic completion/MTP full-tail schedules.
+
+### 11.5 Cached tails and plain weight reuse (Strix Halo)
+
+This pass combines the server prompt-cache tail fix with register reuse in the plain-weight
+tile kernels.
+
+- **Cached combined tails.** `PromptGraph.tail_modes(batch,tokens,dynamic:,cached:)` now
+  combines fixed progressive tails for arbitrary later remainders with dynamic first-prompt
+  remainder widths while preserving checkpoint at `ids.size-1`. `CACHED_PROGRESSIVE` covers
+  batches 32/128/512/768, and `RESERVED_MODES` keeps verifier/host modes separate.
+  `PromptGraph#initialize`, `Qwen4Verifier.open`, `MtpPrefillGraph.tail_modes`, and
+  `MtpDrafter` carry `cached_tails`; `PromptCache.bind` passes `dynamic_tails` for qwen35 and
+  `cached_tails: true`. Batch 4096 falls back to existing tail modes.
+- **Widths exercised.** Batch768 tokens169 keeps fixed [512,128,64,32,16,8,4,2] and adds
+  dynamic width9 mode30; tokens619 adds width11 mode30; tokens312 adds widths256 mode30 and
+  24 mode31. Batch512 tokens169 keeps fixed [256,128,64,32,16,8,4,2] and adds width9 mode28;
+  tokens619 adds width11 mode28. Batch32 tokens13 adds width13 mode14. MtpPrefillGraph batch512
+  tokens169 adds extra widths1..8 modes9,3,5,6,7 and dynamic width9 mode28; tokens619 adds
+  width11 mode28.
+- **Server prompt eval after cached tails.** Ordinary hello 344.3 ms / 37.76 t/s, short 384.7
+  ms / 51.99, medium 974.1–991.9 ms / ~171–175, long 1974.4–1990.9 ms / ~311–314. MTP hello
+  351.97 ms / 36.94, short 394.72 ms / 50.67, medium 1038.05 ms / 163.77, long 2055.87 ms /
+  301.58. Cached repeat requests decode one token at ~142 ms scalar decode.
+- **Plain weight reuse.** `shaders/tile_matvec.comp` for `TOKEN_TILE>1` loads F16/F16_PLANES/
+  BF16_RAW weight blocks once per lane into `plain_a`/`plain_b` and computes all tokens from
+  registers. Corrected standalone benchmark old-vs-new relL2 ~8e-8. Tile8 prompt tails:
+  attn_q F16 2.379→1.670 ms, F16_PLANES 2.588→2.480; output F16 51.901→35.145, F16_PLANES
+  53.840→38.375, BF16_RAW 34.963→33.253; tile8 b64 output F16 114.746→82.070, F16_PLANES
+  107.542→83.121, BF16_RAW 92.183→86.345. Tile4 verify4 output F16 11.894→11.619; tile2
+  output F16 12.132→11.479, F16_PLANES 12.123→11.417, BF16_RAW 11.702→11.216; verify4
+  attn_q/k/v HALF_PLANES slight wins.
+- **Plain reuse server benchmark mixed.** Ordinary hello 346.45 vs cached tails 344.29
+  (slower 2.16 ms), short 391.56 vs 384.66 (slower 6.9 ms), medium 986.91 vs 974.11 (slower
+  12.8 ms), long 1972.09 vs 1990.94 (faster 18.8 ms). MTP hello 350.52 vs 351.97 (faster
+  1.45 ms), short 390.05 vs 394.72 (faster 4.67 ms), medium 1016.27 vs 1038.05 (faster
+  21.8 ms), long 2045.46 vs 2055.87 (faster 10.4 ms).
+- **Plain reuse CLI results.** Ordinary hello 0.199 s / 65.5 t/s, short 0.242 s / 82.5,
+  medium 0.832 s / 204.2, long 1.849 s / 335.2 vs dynamic log hello 0.202/64.4, short
+  0.257/77.7, medium 0.842/202.0, long 1.849/335.4. MTP hello 0.203 s / 64.0 t/s, short
+  0.251 s / 79.6, medium 0.865 s / 196.6, long 1.915 s / 323.7 vs dynamic log hello
+  0.206/63.1, short 0.265/75.4, medium 0.880/193.2, long 1.924/322.3.
+- **Comparison with Vulkan llama.cpp.** Citron cached server prompt eval beats Vulkan warm on
+  ordinary hello (37.76 vs 36.14 t/s) and MTP hello (36.94 vs 35.04), but trails ordinary
+  short (51.99 vs 53.71), medium (171–175 vs 231.97), long (311–314 vs 354.90), and MTP short
+  (50.67 vs 51.89), medium (163.77 vs 220.29), long (301.58 vs 344.69). CLI ordinary/MTP beats
+  Vulkan warm on hello/short and trails medium/long. Decode remains ~7.16 vs 7.33–7.35 t/s.
+- **Remaining blocker.** Server prompt-cache fusion is blocked by the checkpoint boundary at
+  `ids.size-1`; scalar decode of the last token remains ~142 ms, and verify-width fusion costs
+  ~142 ms vs scalar decode ~139 ms so it is not clearly beneficial. Tail architecture remains
+  the prompt-eval blocker: partial kernels still use scalar packed-dot/F16 WMMA tiles and
+  reread weights across tail chunks, while Vulkan llama.cpp amortizes arbitrary-width tails
+  with coopmat1 int8 MMQ for Q8_0 weights and Q8_1 activations.
+- **Tests.** Full `rake test` passes: looped 1 run / 50 assertions, native 2 / 8, phase 3 / 23,
+  PromptCache 10 / 87, Qwen35 40 / 443, sampling 5 / 48, server 15 / 139, speculative 5 / 32,
+  workspace 3 / 7. Added tests for cached combined tail modes, MTP cached tails, cached dynamic
+  completion full tails, and PromptCache bind cached/dynamic tail options.
+
+### 11.6 Rejected experiments and MTP proposal divergence (Strix Halo)
+
+This pass checked the remaining feasible candidates and documented why they were rejected.
+
+- **Selective wave32 verify4 rejected.** Wave32 hurt verify4 kernels: ffn gate+up 0.942→0.958
+  ms, ffn_down 0.448→0.468, attn_qkv 0.282→0.282, ssm_out 0.067→0.084, attn_q HALF_PLANES
+  0.586→0.603, output F16 11.177→12.200. Verify4 remains wave64.
+- **Verify4 partial tile8/16 rejected.** Standalone results were noisy; a focused alternating
+  benchmark gave output F16 tile4 11.636 ms vs tile8 11.220 vs tile16 11.552, while attn_qkv
+  tile4 0.281 vs tile8 0.284 vs tile16 0.282. Actual verify4 output partial tile8 was 11.602
+  ms vs 11.552 before, and verify4 wall 141.690 vs 141.254 ms. The selective schedule was
+  reverted. Verify4 wall remains memory-bandwidth bound (~220 GB/s reading model weights once);
+  compact tiles already coalesce lanes across planes.
+- **BF16_RAW rejected.** Focused 200-iteration standalone benchmark: output b1 F16 11.135 vs
+  BF16_RAW 11.172 (slower 0.037 ms), output b4 11.619 vs 10.952 (faster 0.667), output b8
+  11.723 vs 12.470 (slower 0.747), output b32 35.007 vs 34.331 (faster 0.676), nextn.eh_proj
+  b1 0.568 vs 0.556 (faster 0.012), attn_q b1 0.566 vs 0.569 (slower 0.003), attn_q b32
+  tile8 1.672 vs 1.803 (slower 0.131). Actual graph BF16_RAW made MTP draft width4 ~44.8–46.0
+  ms vs plain reuse 43.9 ms, verify4 wall ~141.4–141.6 vs 141.25, and CLI ordinary/MTP prompt
+  eval mixed/slower (ordinary hello 65.2 vs 65.5, short 81.7 vs 82.5, medium 202.9 vs 204.2;
+  MTP hello 62.5 vs 64.0, medium 194.2 vs 196.6). Reverted; no BF16_RAW scheduled.
+- **MTP acceptance/proposal comparison.** Citron medium64 22 rounds, 43/66 accepted, 2.864
+  emitted/round; HIP llama.cpp medium64 43/59 accepted, mean len 3.15; Vulkan debug medium64
+  draft63 accepted42, mean len3.00, predicted 4124.24 ms/64 = 15.28 t/s. Vulkan warm MTP64
+  medium 15.94 t/s (42/63 accepted, mean len3.00, prompt eval 755.43 ms / 225.04 t/s), long
+  15.85 t/s (42/62 accepted, mean len3.00, prompt eval 1897.04 ms / 326.82 t/s). Current Citron
+  MTP64 medium 14.99–15.01 t/s (22 rounds, 43/66 accepted, prompt eval 194.5–196.2 t/s), long
+  15.42–15.75 t/s (21 rounds, 44/63 accepted, prompt eval 323.7–324.5 t/s). Per-round cost is
+  similar (~190 ms Citron vs ~188 ms Vulkan); medium generation gap is mainly one extra round
+  from lower acceptance/proposal quality, while long is close.
+- **Presence penalty and draft proposals.** Citron defaults presence_penalty 1.5 for reasoning
+  off; llama.cpp server request default is 0. Citron with presence_penalty 0 gave medium64 22
+  rounds / 42/66 accepted and long64 21 rounds / 43/63 accepted, slightly lower acceptance than
+  default (43/66, 44/63). Penalty0 target greedy matched Vulkan at some rounds; Citron penalty0
+  proposals matched Vulkan rounds 1–4 then diverged at round5 (Citron proposals
+  [1330,34030,393], targets [1330,34030,321,32] accepted2; Vulkan proposals [1330,17839,314],
+  sampled34030 accepted1), cascading into different anchors. Llama.cpp MTP draft uses backend
+  top-k sampler k=10; Citron greedy candidates=1 top1; structure matches, so divergence is
+  likely draft decode numerical differences (Q8_0 compact dot/BF16 F16 vs Vulkan MMQ/BF16).
+  Presence penalty discrepancy and draft proposal parity remain unresolved; default penalty was
+  kept because tests assert it and it slightly improves Citron acceptance.
+- **Server fusion blocker.** Prompt-cache/server fusion remains blocked by checkpoint at
+  `ids.size-1`; scalar decode last token ~142 ms; verify-width fusion costs ~142 ms vs scalar
+  decode ~139 ms.
