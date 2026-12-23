@@ -451,10 +451,32 @@ class Qwen35Test < Minitest::Test
                  Citron::Qwen35PromptGraph.tail_modes(768, 170, dynamic: true)
     assert_equal [[512, 20], [64, 30], [32, 14], [12, 21]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 620, dynamic: true)
+    assert_equal [[640, 20], [64, 30], [32, 14]],
+                 Citron::Qwen35PromptGraph.tail_modes(768, 640, dynamic: true)
     assert_equal [[256, 20], [64, 30], [32, 14], [24, 21]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 312, dynamic: true)
     assert_equal [[16, 20], [8, 25], [4, 26], [2, 27]],
                  Citron::Qwen35PromptGraph.tail_modes(32, 13)
+  end
+
+  def test_128_aligned_tail_uses_partial_dense_wmma256
+    graph = Citron::Qwen35CompletionGraph.new(fake_model, [0], 8192, batch: 768, prompt_tokens: 640,
+                                               prompt_cache_layer: nil, checkpoints: false, dynamic_tails: true)
+    entry = graph.instance_variable_get(:@tails).fetch(20)
+    assert_equal 640, entry.first
+    labels = entry.last.map do |op|
+      graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
+    end
+    assert_equal 4, labels.count('qwen4_dense_wmma256_partial')
+    assert_equal 1, labels.count('qwen4_dense_wmma_fused128')
+    assert_equal 2, labels.count('qwen4_projection_prompt')
+    refute_includes labels, 'qwen4_dense_wmma'
+    partial = entry.last.select do |op|
+      graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_dense_wmma256_partial'
+    end
+    assert_equal [80, 48, 40, 40], partial.map { |op| op[2] }
+    assert_equal [3, 3, 3, 3], partial.map { |op| op[3] }
+    assert_equal [640] * 4, partial.map { |op| prompt_words(op)[10] }
   end
 
   def test_cached_tail_modes_combine_progressive_and_dynamic_widths

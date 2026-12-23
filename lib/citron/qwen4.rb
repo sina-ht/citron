@@ -678,6 +678,16 @@ module Citron
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma_fused128'),args.pack('L16'),rows/128,@batch/128]
           return
         end
+        # Widths divisible by 128 but not 256 keep the matrix attention path;
+        # a partial 256-token dense tile amortizes weight reads across the tail.
+        if @batch >= 512 && (@batch%128).zero? && (@batch%256).nonzero? &&
+           (first & 255) == TILES.fetch('Q8_0').first &&
+           second.zero? && rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
+          params = args.dup
+          params[10] = @batch
+          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma256_partial'),params.pack('L16'),rows/128,(@batch+255)/256]
+          return
+        end
         if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
           if @batch >= 256 && (@batch%256).zero?

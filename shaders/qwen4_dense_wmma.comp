@@ -34,7 +34,7 @@
 layout(local_size_x=2*ROW_TILE) in;
 layout(binding=0,std430) buffer Arena {uint w[];};
 #include "private_words.glsl"
-layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows;} p;
+layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,batch;} p;
 #ifdef COMPACT_BACKBONE
 #include "tile_dot.glsl"
 layout(constant_id=0) const uint format=44;
@@ -95,6 +95,9 @@ void main() {
 #if TOKEN_TILE == 2*ROW_TILE && !defined(FUSE_HC)
         uint t=tid;
         for(uint kb2=0;kb2<2;kb2++) {
+#ifdef PARTIAL_WINDOW
+            if(token+t < p.batch) {
+#endif
             uint q=p.qx+((token+t)*blocks+k+kb2)*10;
             float xs=uintBitsToFloat(w[q]);
             [[unroll]] for(uint j=0;j<8;j++) {
@@ -102,6 +105,14 @@ void main() {
                 uint at=t*36+kb2*16+j*2;
                 a_tile[at]=a.x; a_tile[at+1]=a.y;
             }
+#ifdef PARTIAL_WINDOW
+            } else {
+                [[unroll]] for(uint j=0;j<8;j++) {
+                    uint at=t*36+kb2*16+j*2;
+                    a_tile[at]=0; a_tile[at+1]=0;
+                }
+            }
+#endif
         }
 #else
         uint q=p.qx+((token+r)*blocks+kb)*10;
@@ -173,6 +184,9 @@ void main() {
 #else
     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
         uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+#ifdef PARTIAL_WINDOW
+        if(t >= p.batch || r >= p.rows) continue;
+#endif
         uint at=t*p.rows+r;
         float v=acc[i*2+j][e];
         if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);
