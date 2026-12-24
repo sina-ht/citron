@@ -239,6 +239,10 @@ module Citron
   class Qwen35PromptGraph < Qwen35
     include PromptGraph
 
+    def self.tail_modes(batch, tokens=nil, dynamic: false, cached: false)
+      PromptGraph::ClassMethods.instance_method(:tail_modes).bind_call(self,batch,tokens,dynamic:dynamic,cached:cached,coalesce:true)
+    end
+
     private
 
     def build_layer(x, layer)

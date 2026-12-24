@@ -658,7 +658,7 @@ module Citron
           return
         end
         # Fused gate+up tails reuse both weight blocks across 16 tokens.
-        if [64,128].include?(@batch) && @batch%16 == 0 &&
+        if @batch.between?(16,224) && @batch%16 == 0 &&
            (first & 255) == TILES.fetch('Q8_0').first &&
            (second & 255) == TILES.fetch('Q8_0').first && args[5].nonzero? &&
            args[3] >= 1024 && args[3] != 2048 && args[3] != 4096 && rows >= 512
@@ -666,7 +666,7 @@ module Citron
           return
         end
         # 16-token scalar tiles beat WMMA and 32-token tiles on aligned tails.
-        if @batch.between?(16,128) && @batch%16 == 0 && (first & 255) >= 32 && second.zero? &&
+        if @batch.between?(16,224) && @batch%16 == 0 && (first & 255) >= 32 && second.zero? &&
            args[3] >= 1024 && args[3] != 2048 && args[3] != 4096 && rows >= 512
           @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),args.pack('L16'),(groups+1)/2,@batch/16]
           return
@@ -678,9 +678,28 @@ module Citron
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma_fused128'),args.pack('L16'),rows/128,@batch/128]
           return
         end
+        # Arbitrary aligned tails amortize fused gate+up reads across 128-token tiles.
+        if @batch >= 256 && (@batch%128).nonzero? && (@batch%16).zero? &&
+           (first & 255) == TILES.fetch('Q8_0').first &&
+           (second & 255) == TILES.fetch('Q8_0').first && args[5].nonzero? &&
+           rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
+          params = args.dup
+          params[10] = @batch
+          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma_fused128_partial'),params.pack('L16'),rows/128,(@batch+127)/128]
+          return
+        end
         # Widths divisible by 128 but not 256 keep the matrix attention path;
         # a partial 256-token dense tile amortizes weight reads across the tail.
         if @batch >= 512 && (@batch%128).zero? && (@batch%256).nonzero? &&
+           (first & 255) == TILES.fetch('Q8_0').first &&
+           second.zero? && rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
+          params = args.dup
+          params[10] = @batch
+          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma256_partial'),params.pack('L16'),rows/128,(@batch+255)/256]
+          return
+        end
+        # Arbitrary aligned tails amortize dense reads across 256-token tiles.
+        if @batch >= 256 && (@batch%128).nonzero? && (@batch%16).zero? &&
            (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && rows>=2048 && (rows%128).zero? && (args[3]%64).zero?
           params = args.dup
@@ -712,6 +731,20 @@ module Citron
             return
           elsif @batch >= 256 && (@batch%256).zero?
             @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma256'),args.pack('L16'),args[9]/128,@batch/256]
+            return
+          elsif @batch >= 256 && (@batch%128).zero?
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma128'),args.pack('L16'),args[9]/128,@batch/128]
+            return
+          end
+          if @batch >= 2048 && (@batch%256).nonzero? && (@batch%16).zero?
+            params = args.dup
+            params[10] = @batch
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma256_partial'),params.pack('L16'),args[9]/128,(@batch+255)/256]
+            return
+          elsif @batch >= 256 && (@batch%128).nonzero? && (@batch%16).zero?
+            params = args.dup
+            params[10] = @batch
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma128_partial'),params.pack('L16'),args[9]/128,(@batch+127)/128]
             return
           end
         end

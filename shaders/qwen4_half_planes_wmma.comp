@@ -16,7 +16,7 @@
 layout(local_size_x=2*ROW_TILE) in;
 layout(binding=0,std430) buffer Arena {uint w[];};
 #include "private_words.glsl"
-layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows;} p;
+layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,batch;} p;
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared uint a_tile[TOKEN_TILE*36], b_tile[ROW_TILE*36];
 void main() {
@@ -38,14 +38,28 @@ void main() {
         uint t=tid;
         for(uint kb2=0;kb2<2;kb2++) {
             uint bkb=k+kb2;
+#ifdef PARTIAL_WINDOW
+            if(token+t < p.batch) {
+#endif
             uint off=p.x+(token+t)*p.cols+bkb*32;
             [[unroll]] for(uint j=0;j<16;j++) {
                 vec2 x=uintBitsToFloat(uvec2(w[off+2*j],w[off+2*j+1]));
                 uint at=t*36+kb2*16+j;
                 a_tile[at]=packHalf2x16(x);
             }
+#ifdef PARTIAL_WINDOW
+            } else {
+                [[unroll]] for(uint j=0;j<16;j++) {
+                    uint at=t*36+kb2*16+j;
+                    a_tile[at]=0;
+                }
+            }
+#endif
         }
 #else
+#ifdef PARTIAL_WINDOW
+        if(token+r < p.batch) {
+#endif
         uint t=token+r;
         uint bkb=k+tid%2;
         uint off=p.x+t*p.cols+bkb*32;
@@ -54,6 +68,14 @@ void main() {
             uint at=r*36+(tid%2)*16+j;
             a_tile[at]=packHalf2x16(x);
         }
+#ifdef PARTIAL_WINDOW
+        } else {
+            [[unroll]] for(uint j=0;j<16;j++) {
+                uint at=r*36+(tid%2)*16+j;
+                a_tile[at]=0;
+            }
+        }
+#endif
 #endif
         barrier();
         [[unroll]] for(uint k16=0;k16<4;k16++) {
@@ -70,6 +92,9 @@ void main() {
     }
     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
         uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+#ifdef PARTIAL_WINDOW
+        if(t >= p.batch || r >= p.rows) continue;
+#endif
         uint at=t*p.rows+r;
         float v=acc[i*2+j][e];
         if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);

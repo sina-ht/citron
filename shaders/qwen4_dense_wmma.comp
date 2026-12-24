@@ -115,6 +115,9 @@ void main() {
 #endif
         }
 #else
+#ifdef PARTIAL_WINDOW
+        if(token+r < p.batch) {
+#endif
         uint q=p.qx+((token+r)*blocks+kb)*10;
         float xs=uintBitsToFloat(w[q]);
         [[unroll]] for(uint j=0;j<8;j++) {
@@ -122,6 +125,14 @@ void main() {
             uint at=r*36+(tid%2)*16+j*2;
             a_tile[at]=a.x; a_tile[at+1]=a.y;
         }
+#ifdef PARTIAL_WINDOW
+        } else {
+            [[unroll]] for(uint j=0;j<8;j++) {
+                uint at=r*36+(tid%2)*16+j*2;
+                a_tile[at]=0; a_tile[at+1]=0;
+            }
+        }
+#endif
 #endif
         barrier();
         [[unroll]] for(uint k16=0;k16<4;k16++) {
@@ -174,6 +185,9 @@ void main() {
 #elif defined(FUSED_SECOND)
     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
         uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+#ifdef PARTIAL_WINDOW
+        if(t >= p.batch || r >= p.rows) continue;
+#endif
         uint at=t*p.rows+r;
         float gate=acc[i*4+j*2+0][e],up=acc[i*4+j*2+1][e];
         if(p.inv!=0) { float inv=uintBitsToFloat(w[p.inv+t]); gate*=inv; up*=inv; }

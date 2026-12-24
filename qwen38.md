@@ -999,3 +999,182 @@ prompt, and cooperative-matrix prompt attention.
 - **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
   10 / 87, Qwen35 41 / 453, sampling 5 / 48, server 15 / 139, speculative 5 / 32, workspace
   3 / 7.
+
+### 11.8 Coalesced aligned tails and partial WMMA kernels (Strix Halo)
+
+This pass implements the coalesced aligned-tail architecture for Qwen35 dynamic tails while
+preserving Qwen4 and cached progressive tails. It also adds partial WMMA variants for dense,
+fused gate+up, and BF16 half-plane projections.
+
+- **Coalesced dynamic tails.** `Qwen35PromptGraph.tail_modes` overrides the shared
+  `PromptGraph::ClassMethods.tail_modes` with `coalesce: true`. `coalesced_widths` merges the
+  aligned remainder chunks into one matrix-width batch (`aligned = remainder - remainder%32`)
+  and leaves only the short remainder (`remainder%32`) as a partial-window tail. Widths are
+  coalesced only when `aligned` is divisible by 128 or in `COALESCE_WIDTHS`
+  `[32,64,96,160,192,224,352,416,448,480,608,704,736,4064]`; widths 288, 320, 544, 576, and
+  672 stay on the old progressive decomposition because full-graph benchmarks showed the
+  coalesced width slower. Excluded widths fall back to the old `bulk+64+32+short` modes.
+  Cached graphs keep fixed progressive tails for arbitrary later remainders and add coalesced
+  dynamic widths for the first prompt; `Qwen4PromptGraph` keeps `coalesce: false`, preserving
+  Qwen4 behavior.
+- **Scalar and partial projection kernels.** `qwen4_projection_prompt` and
+  `qwen4_projection_fused16` now cover batches 16..224 divisible by 16. Arbitrary aligned
+  widths >=256 not divisible by 128 select partial fused128, dense256, and half-plane
+  WMMA128/256 kernels; widths >=256 divisible by 128 keep the normal WMMA kernels, and
+  widths divisible by 16 keep the matrix attention path. Added
+  `build/qwen4_dense_wmma_fused128_partial.spv`,
+  `build/qwen4_half_planes_wmma128_partial.spv`, and
+  `build/qwen4_half_planes_wmma256_partial.spv` plus workspace variants, matrix-kernel
+  registration, and `PARTIAL_WINDOW` guards in `qwen4_dense_wmma.comp` and
+  `qwen4_half_planes_wmma.comp`. Normal half-plane WMMA128 was added for width >=256
+  divisible by 128. Numeric `CITRON_PROFILE_PROMPT` mode parsing is retained for tail-mode
+  profiling.
+- **Full-graph coalesced tail benchmark.** Synthetic token ids at batch 768, prefill wall
+  time, comparing old dynamic decomposition against the coalesced candidate:
+
+| Remainder width | Baseline chunks | Coalesced chunks | Baseline prefill | Coalesced prefill | Delta |
+|---|---|---|---|---|---|
+| 96 | 64+32 | 96 | 458.939 ms | 386.994 ms | -71.944 ms |
+| 160 | 128+32 | 160 | 677.274 ms | 608.473 ms | -68.801 ms |
+| 192 | 128+64 | 192 | 770.856 ms | 747.909 ms | -22.947 ms |
+| 224 | 128+64+32 | 224 | 944.284 ms | 890.057 ms | -54.226 ms |
+| 288 | 256+32 | 288 | 949.104 ms | 1147.437 ms | +198.333 ms (rejected) |
+| 312 | 256+32+24 | 288+24 | 1141.379 ms | 1322.520 ms | +181.141 ms (rejected) |
+| 320 | 256+64 | 320 | 1040.453 ms | 1174.834 ms | +134.380 ms (rejected) |
+| 352 | 256+64+32 | 352 | 1219.995 ms | 1185.592 ms | -34.403 ms |
+| 416 | 384+32 | 416 | 1285.035 ms | 1268.711 ms | -16.324 ms |
+| 448 | 384+64 | 448 | 1373.165 ms | 1269.062 ms | -104.103 ms |
+| 480 | 384+64+32 | 480 | 1551.210 ms | 1258.979 ms | -292.231 ms |
+| 544 | 512+32 | 544 | 1412.309 ms | 1532.831 ms | +120.522 ms (rejected) |
+| 576 | 512+64 | 576 | 1504.818 ms | 1549.402 ms | +44.584 ms (rejected) |
+| 608 | 512+64+32 | 608 | 1678.795 ms | 1566.137 ms | -112.658 ms |
+| 672 | 640+32 | 672 | 1739.422 ms | 1754.023 ms | +14.601 ms (rejected) |
+| 704 | 640+64 | 704 | 1827.493 ms | 1774.526 ms | -52.967 ms |
+| 736 | 640+64+32 | 736 | 2008.756 ms | 1770.927 ms | -237.830 ms |
+| 170 | 128+32+10 | 160+10 | 834.675 ms | 758.645 ms | -76.030 ms |
+| 620 | 512+64+32+12 | 608+12 | 1855.548 ms | 1710.100 ms | -145.449 ms |
+| 640 | 640 | 640 | 1582.812 ms | 1578.644 ms | -4.169 ms (same width) |
+| 700 | 640+32+28 | 672+28 | 2039.984 ms | 2043.196 ms | +3.212 ms (rejected aligned672; final fallback baseline640+32+28) |
+
+- **Partial kernel standalone benchmark mixed.** Widths 288/320/544/576/672 were rejected
+  after full-graph benchmarks despite individual kernel wins: dense partial256 won at
+  416/448/480/608/704/736/4064 but lost at 288/320/352/544; fused partial128 won at
+  320/352/416/448/480/576/608/736/4064 but lost at 288/544/672/704; half-plane partial128
+  won at 288/320/352/416/448/480/544/576/608/736 but lost at 672/704. Coalesced widths 352
+  and 704 still win full-graph tails (34.4 ms and 53.0 ms faster) even though dense partial256
+  loses at 352 and fused/half-plane partial128 lose at 704. Width 4064 (batch4096 synthetic)
+  partial256 wins dense/fused/half-plane standalone vs 3968+64+32 by 2.309/4.524/9.257 ms;
+  Qwen35 stock CLI uses batch768/512, so 4064 is covered by kernel-selection tests.
+- **Scalar tile threshold tuning rejected.** Focused alternating standalone benchmarks showed
+  tile_prompt fused faster than fused16 at batch16 (-0.042 ms) and224 (-0.143 ms), while
+  fused16 won at32 (+0.003),64 (+0.097),96 (+0.006),128 (+0.214),160 (+0.242), and192
+  (+0.289 ms); projection16 beat projection32_prompt/tile_prompt at32 (+0.182),64 (+0.217),
+  96 (+0.238),128 (+0.258),160 (+0.258), and192 (+0.114 ms), while projection32_prompt won at
+  224 (-0.334 ms) and tile_prompt won at16 (-0.007 ms). A full-graph coalesced224 test with
+  projection32_prompt and tile_prompt fused was much slower: baseline chunks128+64+32
+  946.748 ms vs coalesced224 1279.847 ms (+333.098 ms); profile showed tile_prompt fused
+  456.015 ms and projection32_prompt 444.162 ms vs original fused16 273.190 ms and
+  projection_prompt 362.695 ms. Reverted tuning; fused16/projection16 remain selected for
+  batches 16..224 divisible by 16, and coalesced224 stays at 890.057 ms vs baseline944.284 ms
+  (-54.226 ms).
+- **Parity validation.** Synthetic token ids, baseline dynamic decomposition vs coalesced
+  dynamic tails at batch768:
+
+| Tokens | Relative L2 | Max | Top-1 | Top-20 overlap |
+|---|---|---|---|---|
+| 96 | 0.00666026 | 0.121778 | 100 both | 19/20 |
+| 192 | 0.0432826 | 0.803796 | 100 both | 18/20 |
+| 224 | 0.0100127 | 0.332788 | 100 both | 20/20 |
+| 352 | 0.0285971 | 0.516795 | 100 both | 19/20 |
+| 416 | 0.00747199 | 0.1373 | 100 both | 20/20 |
+| 448 | 0.00623318 | 0.123157 | 100 both | 19/20 |
+| 480 | 0.00841836 | 0.147087 | 100 both | 20/20 |
+| 608 | 0.00538937 | 0.107691 | 100 both | 20/20 |
+| 704 | 0.00775119 | 0.159963 | 100 both | 19/20 |
+| 736 | 0.00573265 | 0.138961 | 100 both | 20/20 |
+
+  Actual prompt parity (coalesced dynamic vs fixed progressive): hello13 relative L2
+  0.0270575 max 0.275673 top1 9419 both overlap 20; short20 0.0134227 max 0.183978 top1
+  332 both overlap 19; medium170 0.0322732 max 0.529008 top1 332 both overlap 20; long620
+  0.0415325 max 0.715937 top1 332 both overlap 19; parity312 coalesced288+24 relative L2
+  0.0364436 max 0.424358 top1 9419 both overlap 19; final parity312 fallback baseline256+32+24
+  relative L2 0.039909 max 0.400624 top1 9419 both overlap 19.
+- **Ordinary CLI results (medians).** 12-token runs: hello13 prefill 0.185–0.186 s / 69.7–70.4
+  t/s, prompt eval 0.197–0.199 s / 65.4–65.9 t/s; short20 prefill 0.231–0.233 s / 85.9–86.4
+  t/s, prompt eval 0.243–0.247 s / 80.9–82.1 t/s; medium170 prefill 0.758–0.762 s / 223.1–224.4
+  t/s, prompt eval 0.770–0.774 s / 218.9–220.8 t/s; long620 prefill 1.713–1.717 s / 361.0–362.0
+  t/s, prompt eval 1.725–1.729 s / 358.5–359.4 t/s. 64-token runs: medium170 prefill
+  0.762–0.764 s / 222.6–223.1 t/s, prompt eval 0.775–0.777 s / 218.9–219.3 t/s; long620 prefill
+  1.724–1.729 s / 358.6–359.6 t/s, prompt eval 1.737–1.741 s / 356.1–356.9 t/s. Decode
+  remained ~7.15–7.19 t/s. Greedy outputs remained identical across all prompts at limits
+  12 and 64. Prompt312 final fallback baseline256+32+24: prefill 1.137–1.138 s / 274.1–274.3
+  t/s, prompt eval 1.149–1.151 s / 271.1–271.5 t/s; coalesced288+24 was 181 ms slower
+  (1.3225 s vs 1.1414 s baseline). Prompt640 coalesced640: prefill 1.569–1.574 s / 406.6–408.0
+  t/s, prompt eval 1.581–1.587 s / 403.4–404.9 t/s, decode ~7.14–7.17 t/s. Prompt700 final
+  fallback baseline640+32+28: prefill 2.031–2.035 s / 344.0–344.7 t/s, prompt eval 2.045–2.049
+  s / 341.7–342.3 t/s (prior coalesced672+28 prompt eval 2.049–2.061 s / 339.6–341.6 t/s);
+  greedy outputs remained identical.
+- **MTP CLI results (medians).** 12-token runs: hello13 prefill 0.195 s / 66.8 t/s, prompt
+  eval 0.206 s / 63.0 t/s; short20 prefill 0.239 s / 83.8 t/s, prompt eval 0.251 s / 79.7
+  t/s; medium170 prefill 0.788 s / 215.7 t/s, prompt eval 0.801 s / 212.3 t/s; long620 prefill
+  1.852 s / 334.7 t/s, prompt eval 1.865 s / 332.5 t/s. Acceptance stayed unchanged: 9/9,
+  6/15, 7/15, 43/66, 44/63; greedy outputs identical. MTP 64-token runs: medium170 prefill
+  0.789 s / 215.4 t/s, prompt eval 0.801 s / 212.2 t/s, generation 14.79 and 13.80 t/s
+  (second verify run noisy 159.7 ms); long620 prefill 1.849–1.850 s / 335.2–335.3 t/s, prompt
+  eval 1.861–1.862 s / 332.9–333.1 t/s, generation 15.52 and 15.46 t/s. Per-round costs:
+  draft ~44.5–45.3 ms, verify ~143–160 ms, commit ~3.1–3.5 ms; medium22 rounds 43/66
+  accepted 2.864 emitted/round, long21 rounds 44/63 accepted 3.000 emitted/round.
+- **Comparison with Vulkan llama.cpp.** Vulkan ordinary warm server prompt eval: hello2
+  359.73 ms / 36.14 t/s, short 372.34 ms / 53.71 t/s, medium 732.85 ms / 231.97 t/s, long
+  1746.97 ms / 354.90 t/s; decode ~7.33–7.35 t/s. Citron ordinary CLI prompt eval beats
+  Vulkan warm on hello13 (65.4 vs 36.14), short20 (80.9–82.1 vs 53.71), and long620
+  (358.5–359.4 vs 354.90); it trails medium170 (218.9–220.8 vs 231.97; prompt eval 770–774 ms
+  vs 733 ms, ~37–41 ms gap; prefill 758–762 ms vs 733 ms, ~25–29 ms gap). Vulkan MTP warm
+  server prompt eval: hello2 371.00 ms / 35.04 t/s, short 385.41 ms / 51.89 t/s, medium
+  771.71 ms / 220.29 t/s, long 1798.73 ms / 344.69 t/s; MTP64 warm generation 15.94 t/s
+  medium and 15.85 t/s long; llama-cli MTP64 prompt eval 163.9 t/s medium and 282.55 t/s
+  long, generation 15.6 and 14.65 t/s. Citron MTP CLI prompt eval beats Vulkan warm on
+  hello13 (63.0 vs 35.04) and short20 (79.7 vs 51.89); it trails medium170 (212.3 vs 220.29;
+  801 ms vs 772 ms, ~29 ms gap) and long620 (332.5 vs 344.69; 1865 ms vs 1799 ms, ~66 ms gap).
+  Citron MTP CLI prompt eval beats llama-cli MTP64 on medium (212.3 vs 163.9) and long
+  (332.5 vs 282.55); MTP64 generation is slower at medium (14.79/13.80 vs Vulkan warm 15.94
+  and llama-cli 15.6) and close/slower at long (15.52/15.46 vs Vulkan warm 15.85, faster than
+  llama-cli 14.65). Per-round cost remains similar (~190 ms Citron vs ~188 ms Vulkan); medium
+  generation gap is mainly one extra round from lower acceptance/proposal quality. Server
+  prompt eval still trails Vulkan warm on short/medium/long after coalesced cached tails:
+  ordinary Citron hello 349.11 ms / 37.24 t/s beats Vulkan 359.73 ms / 36.14 t/s, but short
+  397.11 ms / 50.36 t/s trails 372.34 ms / 53.71 t/s, medium 916.21 ms / 185.55 t/s trails
+  732.85 ms / 231.97 t/s, and long 1868.34 ms / 331.84 t/s trails 1746.97 ms / 354.90 t/s;
+  MTP Citron hello 364.89 ms / 35.63 t/s beats Vulkan 371.00 ms / 35.04 t/s, but short
+  402.50 ms / 49.69 t/s trails 385.41 ms / 51.89 t/s, medium 965.60 ms / 176.06 t/s trails
+  771.71 ms / 220.29 t/s, and long 2003.17 ms / 309.51 t/s trails 1798.73 ms / 344.69 t/s.
+  Presence penalty and MTP proposal divergence remain unresolved.
+- **Server prompt-cache benchmark.** Coalesced cached tails (first prompt dynamic widths plus
+  fixed progressive tails for later remainders) improved server prompt eval on medium/long
+  prompts: ordinary hello 349.11 ms / 37.24 t/s, short 397.11 ms / 50.36 t/s, medium 916.21 ms
+  / 185.55 t/s, long 1868.34 ms / 331.84 t/s; MTP hello 364.89 ms / 35.63 t/s, short 402.50 ms
+  / 49.69 t/s, medium 965.60 ms / 176.06 t/s, long 2003.17 ms / 309.51 t/s. Prior cached tails
+  were ordinary medium 974.1 ms / 174.5 t/s and long 1974.4 ms / 314.0 t/s; MTP medium 1038.05
+  ms / 163.77 t/s and long 2055.87 ms / 301.58 t/s. Coalescing improved ordinary medium/long
+  by ~58/123 ms and MTP medium/long by ~72/53 ms; hello/short were unchanged/noisy (349 vs
+  344 ms, 397 vs 385 ms ordinary; 365 vs 352 ms, 403 vs 395 ms MTP). Repeat cached requests
+  still report prompt_n=1 at ~141–142 ms scalar decode. Server prompt eval includes scalar
+  decode of the last token (~142 ms), while Vulkan `prompt_ms` excludes decode: subtracting
+  the decode step, Citron ordinary server prefill is ~774 ms medium vs Vulkan 733 ms (~41 ms
+  gap) and ~1727 ms long vs Vulkan 1747 ms (~20 ms faster); MTP server prefill is ~823 ms
+  medium vs Vulkan 772 ms (~51 ms gap) and ~1861 ms long vs Vulkan 1799 ms (~62 ms gap).
+- **Remaining blocker.** Prompt-cache/server fusion remains blocked by the checkpoint boundary
+  at `ids.size-1`; scalar decode of the last token remains ~142 ms, and repeat cached requests
+  still decode one token. Coalescing closes most of the tail gap for CLI ordinary/MTP, but
+  Vulkan still leads medium/long server prompt eval; ordinary medium170 trails Vulkan warm by
+  ~37–41 ms prompt eval (~25–29 ms prefill), MTP medium/long trails by ~29 ms and ~66 ms prompt
+  eval. Decode remains close (~7.15–7.19 vs ~7.33–7.35 t/s). Wide batch512 kernels remain
+  competitive; generalized int8 MMQ, RADV FP32 cooperative matrix, and quantization parity
+  changes remain rejected/unscheduled. Presence penalty and MTP proposal divergence remain
+  unresolved.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  10 / 87, Qwen35 43 / 530, sampling 5 / 48, server 15 / 139, speculative 5 / 32, workspace
+  3 / 7. Added Qwen35 tests for coalesced tail modes (including rejected widths and cached
+  combined tails), MTP cached tails, coalesced scalar16 tiles at widths96/160/192/224, partial
+  WMMA kernels at widths608/736/4064, and fused16 extension at batch16/32. Native extension
+  and shaders rebuilt.

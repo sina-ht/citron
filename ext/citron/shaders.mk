@@ -164,7 +164,7 @@ build/qwen4_projection_fused16.spv: shaders/qwen4_projection_fused.comp shaders/
 QWEN4_PREFILL_SHADERS = build/qwen4_sparse_qk.spv build/qwen4_sparse_value.spv build/qwen4_sparse_end.spv build/qwen4_scores_prompt.spv
 
 QWEN4_PREFILL_SHADERS += build/qwen4_recurrent_pack.spv build/qwen4_mixer_down.spv build/qwen4_delta_wave.spv build/qwen4_sparse_matrix.spv build/qwen4_sparse_matrix_end.spv build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_scores_matrix.spv build/qwen4_combine_norm.spv
-all: $(QWEN4_PREFILL_SHADERS) build/qwen4_dense_wmma256.spv build/qwen4_dense_wmma_fused128.spv build/qwen4_dense_wmma256_partial.spv
+all: $(QWEN4_PREFILL_SHADERS) build/qwen4_dense_wmma256.spv build/qwen4_dense_wmma_fused128.spv build/qwen4_dense_wmma_fused128_partial.spv build/qwen4_dense_wmma256_partial.spv
 
 $(QWEN4_PREFILL_SHADERS): build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -173,11 +173,13 @@ build/qwen4_dense_wmma256.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matri
 	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=256 -DTOKEN_PANELS=8 $< -o $@
 build/qwen4_dense_wmma_fused128.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=128 -DTOKEN_PANELS=4 -DROW_TILE=128 -DFUSED_SECOND $< -o $@
+build/qwen4_dense_wmma_fused128_partial.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=128 -DTOKEN_PANELS=4 -DROW_TILE=128 -DFUSED_SECOND -DPARTIAL_WINDOW $< -o $@
 build/qwen4_dense_wmma256_partial.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=256 -DTOKEN_PANELS=8 -DPARTIAL_WINDOW $< -o $@
 
 build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_hc_wmma.spv: shaders/qwen4_matrix_half.glsl
-build/qwen4_mixer_down.spv build/qwen4_dense_wmma.spv build/qwen4_dense_wmma256.spv build/qwen4_dense_wmma_fused128.spv build/qwen4_dense_wmma256_partial.spv build/qwen4_scores_matrix.spv build/qwen4_scores_prompt.spv build/qwen4_combine_norm.spv: shaders/private_words.glsl
+build/qwen4_mixer_down.spv build/qwen4_dense_wmma.spv build/qwen4_dense_wmma256.spv build/qwen4_dense_wmma_fused128.spv build/qwen4_dense_wmma_fused128_partial.spv build/qwen4_dense_wmma256_partial.spv build/qwen4_scores_matrix.spv build/qwen4_scores_prompt.spv build/qwen4_combine_norm.spv: shaders/private_words.glsl
 build/qwen4_scores_short.spv: shaders/qwen4_scores_prompt.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DQUERY_ROWS=8 -O $< -o $@
 build/qwen4_recurrent_pack.spv: shaders/wave_sum64.glsl shaders/private_words.glsl
@@ -227,7 +229,7 @@ build/qwen4_panel4_prompt.spv: PANEL_FLAGS = -DBLOCKS_PER_LANE=4 -DPANEL_ROWS=2 
 $(QWEN4_PANELS): shaders/qwen4_panel_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O $(PANEL_FLAGS) $< -o $@
 
-all: build/qwen4_half_planes_prompt.spv build/qwen4_half_planes_prompt32.spv build/qwen4_half_planes_wmma128.spv build/qwen4_half_planes_wmma256.spv build/qwen4_transpose_input.spv
+all: build/qwen4_half_planes_prompt.spv build/qwen4_half_planes_prompt32.spv build/qwen4_half_planes_wmma128.spv build/qwen4_half_planes_wmma128_partial.spv build/qwen4_half_planes_wmma256.spv build/qwen4_half_planes_wmma256_partial.spv build/qwen4_transpose_input.spv
 
 build/qwen4_half_planes_prompt.spv: shaders/qwen4_half_planes_prompt.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -235,8 +237,12 @@ build/qwen4_half_planes_prompt32.spv: shaders/qwen4_half_planes_prompt.comp | bu
 	glslc --target-env=vulkan1.3 -O -DTOKENS=32 -DDIRECT_SUMS -DCHANNELS=2 $< -o $@
 build/qwen4_half_planes_wmma128.spv: shaders/qwen4_half_planes_wmma.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=128 -DTOKEN_PANELS=4 -DROW_TILE=128 $< -o $@
+build/qwen4_half_planes_wmma128_partial.spv: shaders/qwen4_half_planes_wmma.comp shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=128 -DTOKEN_PANELS=4 -DROW_TILE=128 -DPARTIAL_WINDOW $< -o $@
 build/qwen4_half_planes_wmma256.spv: shaders/qwen4_half_planes_wmma.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=256 -DTOKEN_PANELS=8 -DROW_TILE=128 $< -o $@
+build/qwen4_half_planes_wmma256_partial.spv: shaders/qwen4_half_planes_wmma.comp shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=256 -DTOKEN_PANELS=8 -DROW_TILE=128 -DPARTIAL_WINDOW $< -o $@
 
 build/qwen4_transpose_input.spv: shaders/qwen4_transpose_input.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -273,8 +279,8 @@ WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attent
     decode_qwen4_prompt_strided qwen4_attention_prompt_strided prepare_prompt_strided decode_qwen4 qwen4_attention prepare tile_matvec decode_qwen4_prompt prepare_prompt tile_prompt \
     qwen4_norm_prepare qwen4_combine_norm qwen4_projection_prompt qwen4_projection_fused16 qwen4_panel1_prompt qwen4_panel2_prompt qwen4_panel4_prompt \
     qwen4_delta_prompt qwen4_delta_wave qwen4_router8_prompt qwen4_segment_prompt qwen4_router_prompt qwen4_transpose_input \
-    qwen4_half_planes_prompt qwen4_half_planes_prompt32 qwen4_half_planes_wmma128 qwen4_half_planes_wmma256 qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
-    qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_dense_wmma256 qwen4_dense_wmma_fused128 qwen4_dense_wmma256_partial qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
+    qwen4_half_planes_prompt qwen4_half_planes_prompt32 qwen4_half_planes_wmma128 qwen4_half_planes_wmma128_partial qwen4_half_planes_wmma256 qwen4_half_planes_wmma256_partial qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
+    qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_dense_wmma256 qwen4_dense_wmma_fused128 qwen4_dense_wmma_fused128_partial qwen4_dense_wmma256_partial qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
     qwen4_verify_delta qwen4_delta_commit qwen35_verify_delta qwen35_delta_commit qwen4_attention_prompt qwen4_verify_partial qwen4_verify_partial16 qwen4_verify_partial32 qwen4_verify4 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt
 all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))

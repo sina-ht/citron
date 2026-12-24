@@ -78,19 +78,45 @@ module Citron
         [slice.take(split),slice.drop(split)].flat_map { |half| build_slice(model,half,capacity,batch,options,visits) }
       end
 
+      # Coalesced tails merge the aligned bulk chunks into one matrix-width
+      # batch, leaving only the short remainder as a partial-window tail.
+      # Widths whose coalesced kernels lose to the progressive chunks stay on
+      # the old decomposition; divisible-128 widths already run as one chunk.
+      COALESCE_WIDTHS = [32,64,96,160,192,224,352,416,448,480,608,704,736,4064].freeze
+      def coalesce_width?(width)
+        width % 128 == 0 || COALESCE_WIDTHS.include?(width)
+      end
+
+      def coalesced_widths(batch, tokens)
+        return [] unless tokens
+        remainder = tokens % batch
+        return [] unless remainder >= 32
+        aligned = remainder - remainder%32
+        short = remainder%32
+        return [] unless aligned > 1 && aligned < batch && coalesce_width?(aligned)
+        widths = [aligned]
+        widths << short if short > 1 && short < batch
+        widths
+      end
+
       # Record a full-size matrix schedule for the aligned part of a known
       # remainder. The final short schedule consumes real tokens only.
-      def tail_modes(batch, tokens=nil, dynamic: false, cached: false)
-        return cached_tail_modes(batch,tokens,dynamic) if cached
+      def tail_modes(batch, tokens=nil, dynamic: false, cached: false, coalesce: false)
+        return cached_tail_modes(batch,tokens,dynamic,coalesce) if cached
         # A cached graph outlives its first prompt. Keep progressive tiles for
         # the two cached widths so later remainders do not fall back to width 1.
         unless dynamic
           return [[512,28],[128,20],[64,25],[32,14],[16,27],[8,21],[4,29],[2,26]] if batch == 768
           return [[16,20],[8,25],[4,26],[2,27]] if batch == 32
         end
-        bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
-        short = tokens ? tokens%batch%32 : 0
-        modes = [[bulk,20],[64,30],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+        widths = coalesce ? coalesced_widths(batch,tokens) : []
+        if widths.empty?
+          bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
+          short = tokens ? tokens%batch%32 : 0
+          modes = [[bulk,20],[64,30],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+        else
+          modes = widths.map { |width| [width,width == widths.first ? 20 : 21] }
+        end
         return modes unless batch == 4096 && tokens
         (modes + [[batch-128,25],[1024,26],[256,27]]).uniq(&:first).sort_by { |width,_| -width }
       end
@@ -107,18 +133,20 @@ module Citron
       }.freeze
       RESERVED_MODES = [2,3,4,5,6,7,8,9,10,11,12,13,15,16,17,18,19,22,23,24].freeze
 
-      def cached_tail_modes(batch, tokens, dynamic)
+      def cached_tail_modes(batch, tokens, dynamic, coalesce)
         fixed = CACHED_PROGRESSIVE[batch]
-        return tail_modes(batch,tokens,dynamic:dynamic) unless fixed
+        return tail_modes(batch,tokens,dynamic:dynamic,coalesce:coalesce) unless fixed
         modes = fixed.map(&:dup)
         return modes unless dynamic
-        widths = []
-        bulk = tokens ? (tokens%batch)/128*128 : 0
-        short = tokens ? tokens%batch%32 : 0
-        widths << bulk if bulk > 1 && bulk < batch
-        widths << 64 if 64 > 1 && 64 < batch
-        widths << 32 if 32 > 1 && 32 < batch
-        widths << short if short > 1 && short < batch
+        widths = coalesce ? coalesced_widths(batch,tokens) : []
+        if widths.empty?
+          bulk = tokens ? (tokens%batch)/128*128 : 0
+          short = tokens ? tokens%batch%32 : 0
+          widths << bulk if bulk > 1 && bulk < batch
+          widths << 64 if 64 > 1 && 64 < batch
+          widths << 32 if 32 > 1 && 32 < batch
+          widths << short if short > 1 && short < batch
+        end
         widths.uniq!
         known = modes.to_h { |width,_mode| [width,true] }
         free = (14..41).select { |mode| !RESERVED_MODES.include?(mode) && !modes.any? { |_,m| m == mode } }

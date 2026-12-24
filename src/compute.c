@@ -349,7 +349,13 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(c->cmd, &begin));
-    c->profile_mode = getenv("CITRON_PROFILE_PROMPT") ? 1 : 0;
+    const char *prompt = getenv("CITRON_PROFILE_PROMPT");
+    c->profile_mode = prompt ? 1 : 0;
+    if (prompt) {
+        char *end = NULL;
+        long mode = strtol(prompt, &end, 10);
+        if (end && *end == '\0' && mode >= 1 && mode <= 2 + EXTRA_COMMANDS) c->profile_mode = (int)mode;
+    }
     const char *width = getenv("CITRON_PROFILE_VERIFY_WIDTH");
     if (width) {
         // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
