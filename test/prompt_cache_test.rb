@@ -12,13 +12,16 @@ class PromptCacheTest < Minitest::Test
     def position = @tokens.size
     def state_bytes = 16
     def kv_bytes(n) = 8*n
-    def snapshot = position
-    def rewind(n,state)
-      raise 'wrong checkpoint' unless (state || 0) == n
+    def snapshot(staged: false) = staged ? [:staged, nil] : [position, nil]
+    def staged_state = position
+    def rewind(n,snapshot)
+      states = snapshot&.first
+      states = n if states == :staged
+      raise 'wrong checkpoint' unless (states || 0) == n
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n) == @tokens
     end
-    def prefill(ids)
+    def prefill(ids, final_full: false)
       n = position
       @rows[n,ids.size] = ids
       @tokens.concat(ids)
@@ -34,6 +37,9 @@ class PromptCacheTest < Minitest::Test
     def hidden_rows(n) = "\0" * (n * 4)
     def step(id)
       @tokens.concat([id])
+      [id, 0.0].pack('L<e')
+    end
+    def last_prompt_logits(_width, id, penalty_history: nil)
       [id, 0.0].pack('L<e')
     end
     def images=(_)
@@ -229,13 +235,13 @@ class PromptCacheTest < Minitest::Test
           emitted = []
           cache.generate(ids, 1, sampling:@sampling, seed:1, reuse:true, key:nil) { |id| emitted << id }
           assert_equal [5], emitted
-          assert_equal [[:prefill, 0, [1,2,3,4], 16], [:last, 4, 5], [:pending, 4]], draft.calls
+          assert_equal [[:prefill, 0, [1,2,3,4,5], 20]], draft.calls
           assert_equal 5, draft.position
           emitted = []
           cache.generate(ids, 1, sampling:@sampling, seed:1, reuse:true, key:nil) { |id| emitted << id }
           assert_equal [5], emitted
-          assert_equal [4], draft.rewinds
-          assert_equal [[:prefill, 0, [1,2,3,4], 16], [:last, 4, 5], [:pending, 4], [:last, 4, 5], [:pending, 4]], draft.calls
+          assert_equal [], draft.rewinds
+          assert_equal [[:prefill, 0, [1,2,3,4,5], 20]], draft.calls
         end
       end
     end

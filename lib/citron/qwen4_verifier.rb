@@ -318,24 +318,33 @@ module Citron
       @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
     end
 
-    def snapshot
+    def snapshot(staged: false)
       if @deferred_restore
         Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))
         @deferred_restore = nil
       end
       Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::SAVE_STATE))
-      states = @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) }
+      states = staged ? :staged : @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) }
       [states,@embedding.checkpoint]
     end
+
+    # Read the host staging ranges written by the last SAVE_STATE without
+    # copying them into Ruby strings. Used to materialize staged checkpoints
+    # before parking overwrites the staging buffer.
+    def staged_state = @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) }
 
     def rewind(position, snapshot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
       states, history = snapshot
-      reader = states&.each
-      @active[0...-1].each do |g,_,arena|
-        Compute.write_state(arena,g.zero,reader && Array.new(g.zero.size) { reader.next })
+      if states == :staged
+        Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
+      else
+        reader = states&.each
+        @active[0...-1].each do |g,_,arena|
+          Compute.write_state(arena,g.zero,reader && Array.new(g.zero.size) { reader.next })
+        end
+        Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
       end
-      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
       @tokens.slice!(position..)
       @position = position
       # The history only shortens here, so the positions it keeps are unchanged.
@@ -347,14 +356,16 @@ module Citron
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
 
-    def prefill(ids)
+    def prefill(ids, final_full: false)
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
       widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
       widths.each do |width,mode|
         while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false)
+          final = final_full && offset+width == ids.size
+          full_mode = final && @active[-2][0].respond_to?(:full_mode_for) ? @active[-2][0].full_mode_for(width) : nil
+          forward(ids.slice(offset,width),mode,false,full_mode: full_mode)
           yield(@position-width,width) if block_given?
           offset += width
         end
@@ -466,7 +477,7 @@ module Citron
       @deferred_restore = nil
     end
 
-    def forward(ids,mode,head,checkpoint:false)
+    def forward(ids,mode,head,checkpoint:false,full_mode:nil)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
       @embedding.write_inputs(@active,ids,@images)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
@@ -493,7 +504,13 @@ module Citron
         phase = @pending ? @langfix_phase.dup : @langfix_phase
         graph.write_langfix_phase(arena,phase,plain)
       end
-      run(mode,head,checkpoint:checkpoint)
+      if full_mode && !head
+        trunk_count = @active.size - 1
+        Compute.check(Compute.run_chain(@chain, trunk_count-1, mode)) if trunk_count > 1
+        Compute.check(Compute.run_chain([@chain[trunk_count-1]], 1, full_mode))
+      else
+        run(mode,head,checkpoint:checkpoint)
+      end
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @tokens&.concat(ids) unless @pending
       @position += ids.size

@@ -12,7 +12,7 @@ module Citron
       # prompts faster than batch 32. Requantized files keep batch 32 for short
       # prompts so they can fit the RX 7900 XTX at larger contexts.
       if model && model.metadata['general.file_type'] == 7 && tokens >= 64
-        return verifier ? 512 : 768
+        return 768
       end
       return 32 if tokens < 4096
       verifier ? 512 : 768
@@ -268,6 +268,7 @@ module Citron
 
     def build_prompt_schedule
       super
+      mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
       build_tail_schedules { super }
       build_full_last_layer_schedules
     end
@@ -280,11 +281,13 @@ module Citron
       @full_tails = {}
       @full_modes[@batch] = 2
       Graph.instance_method(:build_prompt_schedule).bind_call(self)
+      mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
       @full_tails[2] = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
       @tail_modes.each_with_index do |(width,_mode),i|
         @batch = width
         @expert_order = nil
         Graph.instance_method(:build_prompt_schedule).bind_call(self)
+        mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
         mode = 3 + i
         @full_modes[width] = mode
         @full_tails[mode] = [width,@prompt_base,@prompt_params,@prompt_dispatches]

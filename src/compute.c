@@ -627,6 +627,25 @@ void citron_output(Compute *c, uint64_t offset, uint32_t bytes) {
                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
+// Copy several disjoint state ranges to host staging under one dependency.
+void citron_outputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n) {
+    VkBufferCopy local[16], shared[16];
+    unsigned nlocal = 0, nshared = 0;
+    if (n > 16) { c->invalid_transfer=1; return; }
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t host=transfer_offset(c,offsets[i],bytes[i]);
+        if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
+        VkBufferCopy copy = {(uint32_t)offsets[i], host, bytes[i]};
+        if (offsets[i] >> 32) shared[nshared++] = copy; else local[nlocal++] = copy;
+    }
+    memory_barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    if (nlocal) vkCmdCopyBuffer(c->cmd, c->local_buffer, c->buffer, nlocal, local);
+    if (nshared) vkCmdCopyBuffer(c->cmd, c->workspace, c->buffer, nshared, shared);
+    memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+}
+
 int citron_finish(Compute *c) {
     if (c->invalid_transfer) return VK_ERROR_INITIALIZATION_FAILED;
     barrier(c, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);

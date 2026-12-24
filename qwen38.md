@@ -1178,3 +1178,145 @@ fused gate+up, and BF16 half-plane projections.
   combined tails), MTP cached tails, coalesced scalar16 tiles at widths96/160/192/224, partial
   WMMA kernels at widths608/736/4064, and fused16 extension at batch16/32. Native extension
   and shaders rebuilt.
+
+### 11.9 Prompt-cache fusion, staged snapshots, exact quant tails, BF16 partial planes, scalar/half-plane tuning, and final Vulkan comparison (Strix Halo)
+
+This pass closes the server prompt-eval gap on Qwen35/Strix Halo and adds exact quant tails,
+BF16 partial-plane tails, staged snapshots, batched state readbacks, projection independence
+marking, scalar dense width16 lane clusters, coalesced672, and MTP batch768. Final server
+prompt eval beats Vulkan warm/warm2 on all prompts; CLI ordinary/MTP prompt eval beats Vulkan
+warm; decode and MTP generation remain slower.
+
+- **Prompt-cache/server last-token fusion.** `PromptCache.generate` now fuses the prompt
+  boundary at `ids.size` for `limit > 0` ordinary no-draft and MTP paths (`fused = limit.positive?
+  && (!@drafter || @mtp)`), prefills with `final_full` at the boundary, runs
+  `last_prompt_logits`, and stores candidate logits in the checkpoint's third element.
+  `limit.zero` and DFlash2 paths retain the old `ids.size-1` boundary. Repeat cached requests
+  reuse the checkpoint logits and report `prompt_n=0`, `prompt_ms=0`, `cached_tokens=ids.size`;
+  emitted outputs remained identical. The `limit.zero` to `limit>0` transition may reuse graphs
+  built with shorter `prompt_tokens` and a scalar width1 tail; that transition is not benchmarked
+  and the old path is retained for `limit.zero`/DFlash2.
+- **Staged snapshot and batched state transfers.** `snapshot(staged: true)` runs `SAVE_STATE`
+  into host staging and returns `[:staged, history]`; `rewind` with `states == :staged` runs
+  `LOAD_STATE` directly without copying into Ruby strings. `park` materializes staged
+  checkpoints before `target.snapshot` overwrites staging. `Compute.outputs` copies up to 16
+  disjoint state ranges under one dependency, and `record_state_transfers` slices ranges in
+  batches of 16. Staged snapshot measured 2.235 ms vs host snapshot 26.141 ms (156,893,184 bytes);
+  outputs batching reduced staged snapshot from 2.47 ms to 2.235 ms. Server fusion checkpoint at
+  boundary170 (non-multiple8192) uses the staged snapshot; repeat cached rewind uses `LOAD_STATE`.
+- **Exact quant verify kernels.** `EXACT_VERIFY_WIDTHS` covers widths 9..15, 17..23, 25..31
+  excluding divisible8 widths; exact wave32 kernels beat partial16 plain at widths9..15 and
+  partial32 wave32 at widths17..31. Standalone deltas: widths9..15 ffn_down -0.004 to -0.059 ms,
+  fused gate+up -0.042 to -0.130 ms, attn_qkv -0.015 to -0.031 ms; widths17..31 ffn_down -0.125
+  to -0.163 ms, fused -0.085 to -0.374 ms, attn_qkv -0.083 to -0.107 ms. Parity bytes_equal true.
+  HALF_PLANES widths9..16 keep partial16, widths17..31 keep partial32, widths2..7 keep partial8,
+  and divisible8 widths16/24/32 keep tile_prompt. Added `VERIFY_EXACT` targets and workspace
+  variants in `ext/citron/shaders.mk`, wave32 variant loader for exact shaders, and exact names
+  in `PROJECTION_SHADERS`.
+- **BF16 partial-plane tails.** HALF_PLANES widths2..31 non-divisible8 use partial8/16/32 plane
+  windows; divisible8 widths16/24/32 keep tile8 planes; batch32 graphs keep F16 format1.
+  Parity exact zero. Prompt700 improved to prefill 1.968–1.982 s / 353.2–355.8 t/s and prompt
+  eval 1.980–1.996 s / 350.6–353.5 t/s from prior 2.031–2.035 s / 344.0–344.7 t/s; prompt640
+  remained prefill 1.567–1.573 s / 407.0–408.4 t/s, prompt eval 1.579–1.585 s / 403.9–405.2
+  t/s; prompt312 remained prefill 1.134–1.138 s / 274.3–275.2 t/s, prompt eval 1.146–1.150 s
+  / 271.3–272.3 t/s. Greedy outputs remained identical.
+- **Scalar dense tile selection and width16 lane clusters.** Scalar dense tiles select
+  `qwen4_projection_prompt20` at160, `qwen4_projection_prompt24` at192, `qwen4_projection32_prompt`
+  at224, and `qwen4_projection_prompt` otherwise; fused16 keeps width16 at96/128/160/192/224
+  and width32 at32/64/16. A 16-lane cluster (format flag 512) wins at160 all shapes (width32 vs
+  width16 deltas: ffn_down -0.008, attn_qkv -0.103, attn_gate -0.039, attn_output -0.055,
+  ssm_out -0.056 ms), at192 all shapes (tile24 deltas: ffn_down -0.159, attn_qkv -0.146,
+  attn_gate -0.053, attn_output -0.074, ssm_out -0.075 ms), and at224 except attn_qkv rows10240
+  (tile32 deltas: ffn_down -0.134, attn_qkv +0.038, attn_gate -0.085, attn_output -0.089,
+  ssm_out -0.076 ms). Attn_qkv rows10240 keeps width32 at224; MTP graphs keep width32 to preserve
+  acceptance/proposal parity. Width8 was slower except attn_qkv (-0.023 ms); tile40/tile80 were
+  slower (+0.102 to +0.552 ms prompt20; fused32 +0.164 ms, fused40 +0.980 ms); rejected.
+  Scalar width16 vs width32 outputs differ by summation order, bytes_equal false with max
+  5.72205e-06 (ffn_down/attn_output/ssm_out), 1.90735e-06 (attn_qkv), 9.53674e-07 (attn_gate);
+  coalesced parity relL2 remained top1 identical (192 0.0433647 max0.802274 overlap18; 224
+  0.0103364 max0.18605 overlap19; prompt700 0.0360464 max0.646147 overlap20).
+- **Half-plane partial256 selection and rejected row64.** Rows12288 attn_q uses partial256 at
+  416/448/480/672/704/736 and partial128 at288/320/352/544/576/608; rows5120 eh_proj uses
+  partial256 at320/352/416/448/480/544/576/608/672/704/736 and partial128 at288; rows1024
+  attn_k/v keep partial128; widths96/128 rows>=4096 use partial128; widths160/192/224 rows>=4096
+  use partial256; attn_k/v use prompt32. Partial256 beats partial128 at160/192/224 by
+  -1.510/-1.272/-1.017 ms. Row64 partial256 was rejected after correcting the shader to load all
+  256 tokens: parity bytes_equal true but slower +0.021/+0.082/+0.012 ms at160/192/224 (the
+  earlier wrong row64 shader loaded only 64 tokens and gave a false speed win). Row64 partial128
+  was also slower (+0.272/+0.477/+0.567/+1.281/+1.762/+1.669 ms at288/320/352/544/576/608).
+- **Coalesced672 re-enabled.** `COALESCE_WIDTHS` includes672 after half-plane partial256
+  findings. Prompt700 coalesced672+28 improved to prefill 1.968–1.982 s / 353.2–355.8 t/s and
+  prompt eval 1.980–1.996 s / 350.6–353.5 t/s from prior 2.031–2.035 s / 344.0–344.7 t/s;
+  parity relL2 0.0360464 max0.646147 top1 332 both overlap20. Prompt640 unchanged 1.572/407.0
+  prefill, prompt312 unchanged 1.134–1.138/274.2–275.2; greedy outputs identical.
+- **Projection independence marking and profile.** `PROJECTION_SHADERS` expanded to scalar,
+  half-plane, dense, panel, matrix, and expert projection kernels; `mark_independent_projections`
+  is applied to prompt tail schedules and full last-layer schedules in Qwen4PromptGraph, Qwen35,
+  Qwen35CompletionGraph, and Qwen35VerifierGraph. Consecutive projections of the same input run
+  without barriers. Server ordinary medium improved from exact2 740.93 ms to exact5 731.08 ms
+  before width16, and final exact10 721.66 ms. Profile with `CITRON_JOIN_ALL=1` gives accurate
+  component sums: width160 total 551.95 ms (prompt20 224.19, fused16 205.02, half-planes partial256
+  68.11, delta_wave 14.36, half-planes prompt32 9.66, prepare 8.15, op0 7.27, op19 3.70, op13
+  3.30, op33 1.15, projection_prompt 1.14, op5 1.08, transpose 0.77, op6 0.49, cache staging
+  0.42, convolution 0.18); prefill wall 707.81 ms, head logits 13.05 ms, host snapshot 25.49 ms,
+  prompt total 746.87 ms (profile timestamp overhead; server prompt_ms 721.66 ms with staged
+  snapshot 2.235 ms). Tail10 total 131.69 ms: verify10 105.43, partial16 10.53, op34 7.04, op0
+  4.92, attention 1.47, prepare 0.72, op1 0.52, op13 0.28, ssm_alpha/beta 0.159/0.144. Head
+  logits GPU projection output ~10.97 ms; head wall ~13.0 ms.
+- **Server prompt-cache benchmark final.** Exact10 server prompt eval, with repeat cached
+  requests reporting `prompt_n=0`, `prompt_ms=0`, `cached_tokens=ids.size`, outputs identical:
+
+| Mode | Prompt | Citron prompt_ms / t/s | Vulkan warm / warm2 prompt_ms / t/s |
+|---|---|---|---|
+| ordinary | hello13 | 187.76 ms / 69.24 | 359.73/36.14; 355.99/36.52 |
+| ordinary | short20 | 218.54 ms / 91.51 | 372.34/53.71; 370.40/54.00 |
+| ordinary | medium170 | 721.66 ms / 235.57 | 732.85/231.97; 728.67/233.30 |
+| ordinary | long620 | 1705.58 ms / 363.51 | 1746.97/354.90; 1740.76/356.17 |
+| MTP | hello13 | 193.95 ms / 67.03 | 371.00/35.04; 370.43/35.09 |
+| MTP | short20 | 226.77 ms / 88.19 | 385.41/51.89; 385.12/51.93 |
+| MTP | medium170 | 761.87 ms / 223.14 | 771.71/220.29; 789.01/215.46 |
+| MTP | long620 | 1756.14 ms / 353.05 | 1798.73/344.69; 1797.77/344.87 |
+
+  Exact9 with width16 enabled for both ordinary and MTP had ordinary medium 714.61 ms / 237.89
+  and MTP medium 736.74 ms / 230.75, but MTP acceptance regressed to 5 rounds 7/15 accepted
+  2.200; disabling width16 for MTP graphs restored 4 rounds 8/12 accepted 2.750 and final MTP
+  prompt eval 761.87 ms / 223.14 still beats Vulkan warm/warm2.
+- **Ordinary CLI final (medians).** Width16 scalar dense tiles: hello13 prefill 0.171–0.173 s /
+  75.2–75.9 t/s, prompt eval 0.184–0.186 s / 69.9–70.5 t/s; short20 prefill 0.202–0.203 s /
+  98.4–99.0 t/s, prompt eval 0.215–0.216 s / 92.4–93.2 t/s; medium170 prefill 0.700–0.703 s /
+  241.8–242.8 t/s, prompt eval 0.712–0.716 s / 237.6–238.8 t/s; long620 prefill 1.688–1.696 s /
+  365.6–367.4 t/s, prompt eval 1.700–1.708 s / 363.0–364.7 t/s. 64-token runs: medium170 prefill
+  0.700–0.703 s / 241.8–242.8 t/s, prompt eval 0.713–0.715 s / 237.6–238.5 t/s; long620 prefill
+  1.695–1.696 s / 365.8–365.6 t/s, prompt eval 1.708 s / 363.1–363.0 t/s. Decode remained
+  ~7.14–7.19 t/s. Greedy outputs identical. Citron CLI prompt eval beats Vulkan warm/warm2 on
+  all prompts (hello 70.5 vs 36.14/36.52; short 93.2 vs 53.71/54.00; medium 237.6–238.8 vs
+  231.97/233.30; long 363.0–364.7 vs 354.90/356.17).
+- **MTP CLI final (medians).** With width16 disabled for MTP graphs: medium170 prefill 0.744 s /
+  228.6 t/s, prompt eval 0.756 s / 224.9 t/s, generation 14.31 t/s; long620 prefill 1.737 s /
+  356.8 t/s, prompt eval 1.749 s / 354.4 t/s, generation 11.43 t/s. Acceptance medium 4 rounds
+  8/12 accepted 2.750 emitted/round; long 5 rounds 7/15 accepted 2.200 emitted/round. Per-round
+  costs: draft 45.13/44.98 ms, verify 142.92/143.88 ms, commit 4.067/3.482 ms. Citron MTP prompt
+  eval beats Vulkan warm server (medium 224.9 vs 220.29; long 354.4 vs 344.69) and llama-cli
+  MTP64 (163.9/282.55). Vulkan warm MTP64 generation remains faster (medium 15.94 vs 14.31;
+  long 15.85 vs 11.43); medium gap is mainly one extra round from lower acceptance/proposal
+  quality. Width16 enabled for MTP gave medium prompt eval 736.74 ms / 230.75 but acceptance
+  regressed to 5 rounds 7/15 accepted 2.200 and generation 11.47 t/s, so MTP graphs keep the
+  32-lane cluster. Presence penalty default 1.5 kept; MTP proposal divergence remains unresolved.
+- **Remaining blockers / out-of-options.** Prompt eval now beats Vulkan warm/warm2 on all server
+  and CLI prompts tested. Decode remains slower (~7.14–7.19 vs Vulkan ~7.33–7.35 t/s, ~2.5–3%
+  gap); MTP generation remains slower (14.31 vs 15.94 medium; 11.43 vs 15.85 long) due to
+  acceptance/proposal divergence and presence-penalty discrepancy, not kernel throughput.
+  Server fusion transition `limit.zero` to `limit>0` is untested. Generalized int8 MMQ is slower
+  than scalar packed-dot/F16 WMMA; RADV FP32 cooperative matrix crashes at pipeline creation;
+  quantization parity changes, activation quantization, BF16_RAW (output b1 F16 11.135 vs
+  BF16_RAW 11.172 slower), scalar output tile4/half-plane head, tile40/tile80, fused32/fused40,
+  width8, and row64 partial kernels remain rejected. Head logits output projection is ~11 ms
+  bandwidth-bound; tail10 verify10 is ~105 ms; width160 bulk ~552 ms is dominated by prompt20
+  (224 ms), fused16 (205 ms), and half-plane partial256 (68 ms). No further feasible kernel
+  optimization identified for decode/MTP generation gaps; Vulkan's cooperative-matrix int8 MMQ
+  path is not portable to RADV here.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  10 / 87, Qwen35 44 / 549, sampling 5 / 48, server 15 / 139, speculative 5 / 32, workspace
+  3 / 7. Added Qwen35 tests for exact verify widths, BF16 partial tails, scalar width16 grids
+  at160/192/224, coalesced672/700, half-plane partial256, verifier768; PromptCache tests for
+  staged snapshots and fused MTP expectations. Native extension and shaders rebuilt.

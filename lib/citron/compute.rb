@@ -18,7 +18,14 @@ module Citron
     def self.record_state_transfers(ctx, ranges)
       [[SAVE_STATE,:output],[LOAD_STATE,:input]].each do |mode,method|
         check(begin_extra(ctx, mode-2))
-        ranges.each { |offset,words| public_send(method,ctx,offset*4,words*4) }
+        ranges.each_slice(16) do |slice|
+          pairs = slice.map { |offset,words| [offset*4,words*4] }
+          if method == :output
+            outputs(ctx, pairs)
+          else
+            inputs(ctx, pairs)
+          end
+        end
         check(finish(ctx))
       end
     end

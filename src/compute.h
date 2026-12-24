@@ -25,6 +25,7 @@ void *citron_transfer_address(Compute *c,uint64_t offset,uint32_t bytes);
 void citron_input(Compute *c, uint64_t offset, uint32_t bytes);
 void citron_inputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n);
 void citron_output(Compute *c, uint64_t offset, uint32_t bytes);
+void citron_outputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n);
 int citron_finish(Compute *c);
 int citron_run(Compute *c);
 int citron_last_times(Compute *c, double *ms, uint32_t capacity);

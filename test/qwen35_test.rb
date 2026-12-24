@@ -238,7 +238,7 @@ class Qwen35Test < Minitest::Test
     fused128 = graph128.instance_variable_get(:@prompt_dispatches).find do |op|
       labels128[graph128.instance_variable_get(:@prompt_dispatches).index(op)] == 'qwen4_projection_fused16'
     end
-    assert_equal [4352, 8], [fused128[2], fused128[3]]
+    assert_equal [2176, 8], [fused128[2], fused128[3]]
     scalar128 = graph128.instance_variable_get(:@prompt_dispatches).select do |op|
       labels128[graph128.instance_variable_get(:@prompt_dispatches).index(op)] == 'qwen4_projection_prompt'
     end
@@ -281,7 +281,13 @@ class Qwen35Test < Minitest::Test
 
   def test_coalesced_scalar_tail_uses_16_token_tiles
     model = fake_model
-    [96,160,192,224].each do |width|
+    expected = {
+      96 => ['qwen4_projection_prompt', [6] * 6, [1280, 768, 6, 6, 640, 640]],
+      160 => ['qwen4_projection_prompt20', [8] * 4, [640, 384, 320, 320]],
+      192 => ['qwen4_projection_prompt24', [8] * 4, [640, 384, 320, 320]],
+      224 => ['qwen4_projection32_prompt', [7] * 4, [1280, 384, 320, 320]],
+    }
+    expected.each do |width, (kernel, tile_counts, expected_grids)|
       graph = Citron::Qwen35CompletionGraph.new(model, [0], 8192, batch: 768, prompt_tokens: width,
                                                  prompt_cache_layer: nil, checkpoints: false, dynamic_tails: true)
       entry = graph.instance_variable_get(:@tails).fetch(20)
@@ -289,17 +295,24 @@ class Qwen35Test < Minitest::Test
       labels = entry.last.map do |op|
         graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
       end
-      assert_equal 6, labels.count('qwen4_projection_prompt')
       assert_equal 1, labels.count('qwen4_projection_fused16')
       scalar = entry.last.select do |op|
-        graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_projection_prompt'
+        graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == kernel
       end
-      assert_equal [width / 16] * 6, scalar.map { |op| op[3] }
-      assert_equal [1280, 768, 6, 6, 640, 640], scalar.map { |op| op[2] }
+      assert_equal tile_counts, scalar.map { |op| op[3] }
+      assert_equal expected_grids, scalar.map { |op| op[2] }
+      if kernel != 'qwen4_projection_prompt'
+        other = entry.last.select do |op|
+          graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_projection_prompt'
+        end
+        assert_equal 2, other.size
+        assert_equal [width / 16] * 2, other.map { |op| op[3] }
+        assert_equal [6, 6], other.map { |op| op[2] }
+      end
       fused = entry.last.find do |op|
         graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_projection_fused16'
       end
-      assert_equal [4352, width / 16], [fused[2], fused[3]]
+      assert_equal [2176, width / 16], [fused[2], fused[3]]
     end
   end
 
@@ -313,13 +326,13 @@ class Qwen35Test < Minitest::Test
     labels11 = entry11.last.map do |op|
       graph11.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
     end
-    assert_equal 5, labels11.count('qwen4_verify_partial16')
-    partial11 = entry11.last.select do |op|
-      graph11.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify_partial16'
+    assert_equal 5, labels11.count('qwen4_verify11')
+    exact11 = entry11.last.select do |op|
+      graph11.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify11'
     end
-    assert_equal [1] * 5, partial11.map { |op| op[3] }
-    assert_equal [2560, 1536, 1280, 4352, 1280], partial11.map { |op| op[2] }
-    assert_equal [11] * 5, partial11.map { |op| prompt_words(op)[14] }
+    assert_equal [1] * 5, exact11.map { |op| op[3] }
+    assert_equal [2560, 1536, 1280, 4352, 1280], exact11.map { |op| op[2] }
+    assert_equal [11] * 5, exact11.map { |op| prompt_words(op)[14] }
 
     graph5 = Citron::Qwen35CompletionGraph.new(model, [0], 8192, batch: 512, prompt_tokens: 165,
                                                prompt_cache_layer: nil, checkpoints: false)
@@ -343,13 +356,13 @@ class Qwen35Test < Minitest::Test
     labels20 = entry20.last.map do |op|
       graph20.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
     end
-    assert_equal 5, labels20.count('qwen4_verify_partial32')
-    partial20 = entry20.last.select do |op|
-      graph20.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify_partial32'
+    assert_equal 5, labels20.count('qwen4_verify20')
+    exact20 = entry20.last.select do |op|
+      graph20.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify20'
     end
-    assert_equal [1] * 5, partial20.map { |op| op[3] }
-    assert_equal [2560, 1536, 1280, 4352, 1280], partial20.map { |op| op[2] }
-    assert_equal [20] * 5, partial20.map { |op| prompt_words(op)[14] }
+    assert_equal [1] * 5, exact20.map { |op| op[3] }
+    assert_equal [2560, 1536, 1280, 4352, 1280], exact20.map { |op| op[2] }
+    assert_equal [20] * 5, exact20.map { |op| prompt_words(op)[14] }
 
     graph24 = Citron::Qwen35CompletionGraph.new(model, [0], 8192, batch: 512, prompt_tokens: 536,
                                                 prompt_cache_layer: nil, checkpoints: false)
@@ -365,6 +378,64 @@ class Qwen35Test < Minitest::Test
     end
     assert_equal [3] * 7, tiles24.map { |op| op[3] }
     assert_equal [2560, 1536, 12, 12, 1280, 4352, 1280], tiles24.map { |op| op[2] }
+  end
+
+  def test_half_plane_prompt_tails_use_partial_window_tiles
+    model = fake_model
+    graph11 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 512, prompt_tokens: 619,
+                                                 prompt_cache_layer: nil, checkpoints: false)
+    entry11 = graph11.instance_variable_get(:@tails).fetch(21)
+    labels11 = entry11.last.map do |op|
+      graph11.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
+    end
+    assert_equal 3, labels11.count('qwen4_verify_partial16')
+    partial11 = entry11.last.select do |op|
+      graph11.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify_partial16'
+    end
+    assert_equal [11] * 3, partial11.map { |op| prompt_words(op)[14] }
+    assert_equal 3, labels11.count('qwen4_verify11')
+    exact11 = entry11.last.select do |op|
+      graph11.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify11'
+    end
+    assert_equal [11] * 3, exact11.map { |op| prompt_words(op)[14] }
+
+    graph5 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 512, prompt_tokens: 165,
+                                                prompt_cache_layer: nil, checkpoints: false)
+    entry5 = graph5.instance_variable_get(:@tails).fetch(21)
+    labels5 = entry5.last.map do |op|
+      graph5.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
+    end
+    assert_equal 6, labels5.count('qwen4_verify_partial')
+    partial5 = entry5.last.select do |op|
+      graph5.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify_partial'
+    end
+    assert_equal [5] * 6, partial5.map { |op| prompt_words(op)[14] }
+
+    graph20 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 512, prompt_tokens: 532,
+                                                 prompt_cache_layer: nil, checkpoints: false)
+    entry20 = graph20.instance_variable_get(:@tails).fetch(21)
+    labels20 = entry20.last.map do |op|
+      graph20.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
+    end
+    assert_equal 3, labels20.count('qwen4_verify_partial32')
+    partial20 = entry20.last.select do |op|
+      graph20.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify_partial32'
+    end
+    assert_equal [20] * 3, partial20.map { |op| prompt_words(op)[14] }
+    assert_equal 3, labels20.count('qwen4_verify20')
+    exact20 = entry20.last.select do |op|
+      graph20.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first == 'qwen4_verify20'
+    end
+    assert_equal [20] * 3, exact20.map { |op| prompt_words(op)[14] }
+
+    graph24 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 512, prompt_tokens: 536,
+                                                 prompt_cache_layer: nil, checkpoints: false)
+    entry24 = graph24.instance_variable_get(:@tails).fetch(21)
+    labels24 = entry24.last.map do |op|
+      graph24.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
+    end
+    assert_equal 6, labels24.count('tile_prompt')
+    refute_includes labels24, 'qwen4_verify_partial32'
   end
 
   def test_full_attention_half_planes_prompt32_for_aligned_batch
@@ -499,7 +570,7 @@ class Qwen35Test < Minitest::Test
                  Citron::Qwen35PromptGraph.tail_modes(768, 192, dynamic: true)
     assert_equal [[256, 20], [64, 30], [32, 14], [24, 21]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 312, dynamic: true)
-    assert_equal [[640, 20], [64, 30], [32, 14], [28, 21]],
+    assert_equal [[672, 20], [28, 21]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 700, dynamic: true)
     assert_equal [[256, 20], [64, 30], [32, 14]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 288, dynamic: true)
@@ -507,7 +578,7 @@ class Qwen35Test < Minitest::Test
                  Citron::Qwen35PromptGraph.tail_modes(768, 544, dynamic: true)
     assert_equal [[512, 20], [64, 30], [32, 14]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 576, dynamic: true)
-    assert_equal [[640, 20], [64, 30], [32, 14]],
+    assert_equal [[672, 20]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 672, dynamic: true)
     assert_equal [[16, 20], [8, 25], [4, 26], [2, 27]],
                  Citron::Qwen35PromptGraph.tail_modes(32, 13)
@@ -573,7 +644,8 @@ class Qwen35Test < Minitest::Test
     end
     assert_equal 2, labels736.count('qwen4_dense_wmma256_partial')
     assert_equal 1, labels736.count('qwen4_dense_wmma_fused128_partial')
-    assert_equal 3, labels736.count('qwen4_half_planes_wmma128_partial')
+    assert_equal 1, labels736.count('qwen4_half_planes_wmma256_partial')
+    assert_equal 2, labels736.count('qwen4_half_planes_wmma128_partial')
 
     graph4064 = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 4096, prompt_tokens: 32736,
                                                    prompt_cache_layer: nil, checkpoints: false, dynamic_tails: true)
@@ -609,7 +681,7 @@ class Qwen35Test < Minitest::Test
                  Citron::Qwen35PromptGraph.tail_modes(768, 619, dynamic: true, cached: true)
     assert_equal [[512, 28], [256, 30], [128, 20], [64, 25], [32, 14], [24, 31], [16, 27], [8, 21], [4, 29], [2, 26]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 312, dynamic: true, cached: true)
-    assert_equal [[640, 30], [512, 28], [128, 20], [64, 25], [32, 14], [28, 31], [16, 27], [8, 21], [4, 29], [2, 26]],
+    assert_equal [[672, 30], [512, 28], [128, 20], [64, 25], [32, 14], [28, 31], [16, 27], [8, 21], [4, 29], [2, 26]],
                  Citron::Qwen35PromptGraph.tail_modes(768, 700, dynamic: true, cached: true)
     reserved = Citron::PromptGraph::ClassMethods::RESERVED_MODES
     [32, 512, 768].each do |batch|
@@ -927,7 +999,7 @@ class Qwen35Test < Minitest::Test
     assert_equal 32, Citron::Qwen35.prefill_batch(63, model: model, capacity: 4096)
     assert_equal 768, Citron::Qwen35.prefill_batch(64, model: model, capacity: 4096)
     assert_equal 768, Citron::Qwen35.prefill_batch(4096, model: model, capacity: 4096)
-    assert_equal 512, Citron::Qwen35.prefill_batch(64, verifier: true, model: model, capacity: 4096)
+    assert_equal 768, Citron::Qwen35.prefill_batch(64, verifier: true, model: model, capacity: 4096)
     requantized = FakeModel.new(model.metadata.merge('general.file_type' => 15), model.tensors, model.path)
     assert_equal 32, Citron::Qwen35.prefill_batch(100, model: requantized, capacity: 4096)
     assert_equal 768, Citron::Qwen35.prefill_batch(4096, model: requantized, capacity: 4096)

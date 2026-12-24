@@ -82,7 +82,7 @@ module Citron
       # batch, leaving only the short remainder as a partial-window tail.
       # Widths whose coalesced kernels lose to the progressive chunks stay on
       # the old decomposition; divisible-128 widths already run as one chunk.
-      COALESCE_WIDTHS = [32,64,96,160,192,224,352,416,448,480,608,704,736,4064].freeze
+      COALESCE_WIDTHS = [32,64,96,160,192,224,352,416,448,480,608,672,704,736,4064].freeze
       def coalesce_width?(width)
         width % 128 == 0 || COALESCE_WIDTHS.include?(width)
       end
@@ -221,6 +221,7 @@ module Citron
         @batch = width
         @expert_order = nil
         yield
+        mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
         @tails[mode] = [width,@prompt_base,@prompt_params,@prompt_dispatches]
       end
       @batch,@prompt_base,@prompt_params,@prompt_dispatches = full
@@ -361,6 +362,7 @@ module Citron
 
     def build_prompt_schedule
       super
+      mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
       build_tail_schedules { super }
       build_full_last_layer_schedules
     end
@@ -373,11 +375,13 @@ module Citron
       @full_tails = {}
       @full_modes[@batch] = 2
       Graph.instance_method(:build_prompt_schedule).bind_call(self)
+      mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
       @full_tails[2] = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
       @tail_modes.each_with_index do |(width,_mode),i|
         @batch = width
         @expert_order = nil
         Graph.instance_method(:build_prompt_schedule).bind_call(self)
+        mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
         mode = 3 + i
         @full_modes[width] = mode
         @full_tails[mode] = [width,@prompt_base,@prompt_params,@prompt_dispatches]

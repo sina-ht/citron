@@ -15,6 +15,18 @@ module Citron
     WMMA_EXPERT_FORMATS = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     WIDE_WMMA_EXPERT_FORMATS = (WMMA_EXPERT_FORMATS + %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }).freeze
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
+    # Exact quant prompt tails beat partial windows at non-divisible-8 widths
+    # 9..31 (widths 16, 24 and 32 keep their 8-token tiles). BF16 half-plane
+    # tails stay on partial windows: partial16 beats exact at attn_q widths 9..16.
+    EXACT_VERIFY_WIDTHS = [9,10,11,12,13,14,15,17,18,19,20,21,22,23,25,26,27,28,29,30,31].freeze
+    EXACT_VERIFY_SHADERS = EXACT_VERIFY_WIDTHS.map { |width| "qwen4_verify#{width}" }.freeze
+    PROJECTION_SHADERS = (%w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial qwen4_verify_partial16 qwen4_verify_partial32
+                             qwen4_projection_prompt qwen4_projection_prompt20 qwen4_projection_prompt24 qwen4_projection32_prompt qwen4_projection_fused16
+                             qwen4_half_planes_prompt qwen4_half_planes_prompt32 qwen4_half_planes_wmma128 qwen4_half_planes_wmma128_partial
+                             qwen4_half_planes_wmma256 qwen4_half_planes_wmma256_partial
+                             qwen4_dense_wmma qwen4_dense_wmma256 qwen4_dense_wmma_fused128 qwen4_dense_wmma_fused128_partial qwen4_dense_wmma256_partial
+                             qwen4_backbone_wmma qwen4_panel1_prompt qwen4_panel2_prompt qwen4_panel4_prompt qwen4_q8_matrix_prompt qwen4_iq4_matrix_prompt
+                             qwen4_routed_wmma qwen4_segment_prompt qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 qwen4_routed16_prompt] + EXACT_VERIFY_SHADERS).freeze
     attr_reader :ple_input, :rope_input
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
@@ -180,7 +192,7 @@ module Citron
     end
 
     def variant_loader(shader)
-      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma tile_matvec qwen4_verify_partial32 qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma tile_matvec qwen4_verify_partial32 qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader) || EXACT_VERIFY_SHADERS.include?(shader)
       super
     end
 
@@ -515,7 +527,7 @@ module Citron
     # the last run without a barrier. The block yields [kernel, words].
     def mark_independent_projections(ops)
       return if ENV['CITRON_JOIN_ALL'] == '1'
-      shaders = %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial]
+      shaders = PROJECTION_SHADERS
       projection = lambda do |kernel|
         name = @prompt_kernels.key(kernel)&.first
         name ? shaders.include?(name) : @variants.key(kernel) && @variants.key(kernel).first & 256 == 0
@@ -647,28 +659,55 @@ module Citron
         # Widths not divisible by 8 use a partial window so each weight block is
         # read once per row tile instead of once per token. Width 24 keeps the
         # 8-token tile, which is faster than partial32 (e.g. ffn_down 0.604 vs
-        # 0.774 ms).
-        if @batch.between?(3,31) && @batch%8 != 0 &&
-           (first & 255) >= 32 && (second.zero? || (second & 255) >= 32) &&
+        # 0.774 ms). BF16 half-plane prompt tails also reuse each plane block
+        # across the partial window, winning at widths 2..31 not divisible by 8.
+        # Quant prompt tails at widths 9..31 use exact token-tile kernels, which
+        # beat partial16/partial32 across ffn_down, fused gate+up and attn_qkv.
+        quant_partial = @batch >= 3 && (first & 255) >= 32 && (second.zero? || (second & 255) >= 32)
+        half_partial = first == HALF_PLANES && second.zero?
+        if @batch.between?(2,31) && @batch%8 != 0 && (quant_partial || half_partial) &&
            args[3] >= 1024 && rows >= 512
-          shader = @batch <= 8 ? 'qwen4_verify_partial' : @batch <= 16 ? 'qwen4_verify_partial16' : 'qwen4_verify_partial32'
+          shader = if quant_partial && EXACT_VERIFY_WIDTHS.include?(@batch)
+                     "qwen4_verify#{@batch}"
+                   else
+                     @batch <= 8 ? 'qwen4_verify_partial' : @batch <= 16 ? 'qwen4_verify_partial16' : 'qwen4_verify_partial32'
+                   end
           params = args.dup
           params[14] = @batch
           @prompt_dispatches << [prompt_kernel(shader,[first,second]),params.pack('L16'),groups,1]
           return
         end
-        # Fused gate+up tails reuse both weight blocks across 16 tokens.
+        # Fused gate+up tails reuse both weight blocks across prompt tiles.
+        # Width 16 halves the lane cluster and wins at coalesced widths 96..224.
         if @batch.between?(16,224) && @batch%16 == 0 &&
            (first & 255) == TILES.fetch('Q8_0').first &&
            (second & 255) == TILES.fetch('Q8_0').first && args[5].nonzero? &&
            args[3] >= 1024 && args[3] != 2048 && args[3] != 4096 && rows >= 512
-          @prompt_dispatches << [prompt_kernel('qwen4_projection_fused16',[first,second]),args.pack('L16'),rows/4,@batch/16]
+          if [96,128,160,192,224].include?(@batch)
+            @prompt_dispatches << [prompt_kernel('qwen4_projection_fused16',[first | 512, second]),args.pack('L16'),rows/8,@batch/16]
+          else
+            @prompt_dispatches << [prompt_kernel('qwen4_projection_fused16',[first,second]),args.pack('L16'),rows/4,@batch/16]
+          end
           return
         end
-        # 16-token scalar tiles beat WMMA and 32-token tiles on aligned tails.
+        # Scalar dense tiles beat WMMA on aligned tails. Tile widths 20/24/32
+        # amortize weight reads better at coalesced widths 160/192/224. A 16-lane
+        # cluster halves register pressure and wins at 160/192 and at 224 except
+        # attn_qkv (rows 10240), which keeps the 32-lane cluster. MTP graphs keep
+        # the 32-lane cluster to preserve acceptance/proposal parity.
         if @batch.between?(16,224) && @batch%16 == 0 && (first & 255) >= 32 && second.zero? &&
            args[3] >= 1024 && args[3] != 2048 && args[3] != 4096 && rows >= 512
-          @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),args.pack('L16'),(groups+1)/2,@batch/16]
+          shader, tile = case @batch
+                         when 160 then ['qwen4_projection_prompt20', 20]
+                         when 192 then ['qwen4_projection_prompt24', 24]
+                         when 224 then ['qwen4_projection32_prompt', 32]
+                         else ['qwen4_projection_prompt', 16]
+                         end
+          mtp_graph = @mtp || (@prompt_cache_layer == meta('block_count') - 1)
+          wide16 = !mtp_graph && (@batch == 160 || @batch == 192 || (@batch == 224 && rows != 10240))
+          formats = wide16 ? [first | 512, second] : [first, second]
+          grid = wide16 ? rows/16 : (groups+1)/2
+          @prompt_dispatches << [prompt_kernel(shader, formats), args.pack('L16'), grid, @batch/tile]
           return
         end
         if @batch >= 256 && (@batch%128).zero? &&
@@ -744,9 +783,37 @@ module Citron
           elsif @batch >= 256 && (@batch%128).nonzero? && (@batch%16).zero?
             params = args.dup
             params[10] = @batch
-            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma128_partial'),params.pack('L16'),args[9]/128,(@batch+127)/128]
+            rows = args[9]
+            use256 = if rows >= 4096
+                       if rows == 12288
+                         [416,448,480,672,704,736].include?(@batch)
+                       elsif rows == 5120
+                         [320,352,416,448,480,544,576,608,672,704,736].include?(@batch)
+                       else
+                         @batch >= 416
+                       end
+                     else
+                       false
+                     end
+            if use256
+              @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma256_partial'),params.pack('L16'),rows/128,(@batch+255)/256]
+            else
+              @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma128_partial'),params.pack('L16'),rows/128,(@batch+127)/128]
+            end
             return
           end
+        end
+        if @batch.between?(96,224) && @batch%16 == 0 && first == HALF_PLANES && second.zero? &&
+           args[9] >= 4096
+          params = args.dup
+          params[10] = @batch
+          rows = args[9]
+          if [96,128].include?(@batch)
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma128_partial'),params.pack('L16'),rows/128,(@batch+127)/128]
+          else
+            @prompt_dispatches << [prompt_kernel('qwen4_half_planes_wmma256_partial'),params.pack('L16'),rows/128,(@batch+255)/256]
+          end
+          return
         end
         if @batch >= 64 && first == HALF_PLANES && second.zero?
           transpose = prompt_kernel('qwen4_transpose_input')
