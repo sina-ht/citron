@@ -47,23 +47,23 @@ module Citron
 
     def head_input(x)
       name = @model.tensors.key?('blk.64.nextn.shared_head_norm.weight') ? 'nextn.shared_head_norm' : 'output_norm'
-      @h_nextn = norm(x, name, @emb)
+      @h_nextn = scalar_norm(x, name, @emb)
     end
 
     def build_layer(x, layer)
       @layer = layer
       start = @dispatches.size
       @h_input ||= alloc(@emb)
-      h_norm = norm(@h_input, 'nextn.hnorm', @emb)
-      e_norm = norm(x, 'nextn.enorm', @emb)
+      h_norm = scalar_norm(@h_input, 'nextn.hnorm', @emb)
+      e_norm = scalar_norm(x, 'nextn.enorm', @emb)
       concat = concat(e_norm, h_norm, @emb)
       cur = fused_projection(concat, weight('nextn.eh_proj.weight'))
       inpSA = cur
-      mixed = norm(cur, 'attn_norm', @emb)
+      mixed = scalar_norm(cur, 'attn_norm', @emb)
       branch = attention(mixed)
       cur = elementwise(4, branch, inpSA, @emb)
       ffn_residual = cur
-      normalized = norm(cur, 'post_attention_norm', @emb)
+      normalized = scalar_norm(cur, 'post_attention_norm', @emb)
       hidden = fused_projection(normalized, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
       ffn = matrix('ffn_down', hidden)
       output = elementwise(4, ffn, ffn_residual, @emb)

@@ -85,16 +85,46 @@ module Citron
     end
 
     def head_input(x)
-      @mtp ? x : norm(x, 'output_norm', @emb)
+      @mtp ? x : scalar_norm(x, 'output_norm', @emb)
+    end
+
+    # Scalar decode RMS norm for a 5120-channel row. When the next op packs
+    # this normalized output for a projection, fuse the norm and Q8 packing
+    # into one dispatch. Verification rows keep the generic norm and prepare
+    # ops; prompt tails never use this row unit.
+    def scalar_norm(x, name, dim = @emb, heads = 1)
+      weight_offset = weight(name + '.weight').first
+      out = alloc(dim * heads)
+      record(0, heads, 0, x, weight_offset, out, dim, @eps)
+      op = @dispatches.last
+      if dim == @emb && heads == 1 && @emb == 5120
+        unit = row_unit(op, op) do |_stride, rows|
+          if rows == 1
+            qx = unit.state[:qx]
+            if qx
+              [[prompt_kernel('qwen35_norm_pack_scalar'), 1, [x, weight_offset, out, qx, dim, @eps]]]
+            else
+              [[prompt_kernel('qwen35_norm_scalar'), 1, [x, weight_offset, out, dim, @eps]]]
+            end
+          else
+            pack_op = unit.last
+            entries = [[0, op[1], op[2]]]
+            entries << [2, pack_op[1], pack_op[2]] unless pack_op.equal?(op)
+            entries
+          end
+        end
+        @pack_after = [unit, out]
+      end
+      out
     end
 
     def build_layer(x, layer)
       @layer = layer
       start = @dispatches.size
-      mixed = norm(x, 'attn_norm', @emb)
+      mixed = scalar_norm(x, 'attn_norm', @emb)
       branch = full_attention?(layer) ? attention(mixed, residual: x) : recurrent(mixed, residual: x)
       x = branch
-      normalized = norm(x, 'post_attention_norm', @emb)
+      normalized = scalar_norm(x, 'post_attention_norm', @emb)
       hidden = fused_projection(normalized, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
       output = matrix('ffn_down', hidden, residual: x)
       if @prompt_cache_layer == layer
@@ -249,7 +279,7 @@ module Citron
       output = super
       if @mtp && layer == meta('block_count') - meta('nextn_predict_layers') - 1
         @layer = nil
-        output = norm(output, 'output_norm', @emb)
+        output = scalar_norm(output, 'output_norm', @emb)
         @hidden_output = true
       end
       output

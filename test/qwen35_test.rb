@@ -159,7 +159,9 @@ class Qwen35Test < Minitest::Test
   def test_head_output_projection_allocates_logits_vector
     graph = Citron::Qwen35.new(fake_model, [], 8192, logits: true, greedy: false, candidates: 0, batch: 1)
     ops = graph.instance_variable_get(:@dispatches)
-    projection = ops.find { |kernel, _, args| kernel >= Citron::Graph::KERNELS.size }
+    labels = generic_labels(graph, ops)
+    assert_equal ['qwen35_norm_pack_scalar', 'projection'], labels
+    projection = ops.find { |kernel, _, args| kernel >= Citron::Graph::KERNELS.size && args[2] == graph.output }
     assert_equal 248320, graph.instance_variable_get(:@output_size)
     assert_equal projection[2][2], graph.output
     refute_equal projection[2][2], projection[2][1]
@@ -844,6 +846,20 @@ class Qwen35Test < Minitest::Test
     assert_equal [8, 7, 6, 5, 4, 3, 2], graph.instance_variable_get(:@verify).keys
   end
 
+  def test_qwen35_scalar_norm_keeps_generic_rows_for_verification_widths
+    model = fake_model
+    graph = Citron::Qwen35VerifierGraph.new(model, [63], 8192, batch: 8, prompt_tokens: 98,
+                                            prompt_cache_layer: 63, checkpoints: false, mtp: true)
+    verify = graph.instance_variable_get(:@verify)
+    labels4 = verify[4][2].map do |op|
+      graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
+    end
+    refute_includes labels4, 'qwen35_norm_scalar'
+    refute_includes labels4, 'qwen35_norm_pack_scalar'
+    assert_includes labels4, 'decode_qwen4_prompt'
+    assert_includes labels4, 'prepare_prompt'
+  end
+
   def test_plain_embedding_gathers_single_shard_rows
     Tempfile.create('qwen35-emb') do |file|
       file.write("\0" * (34 * 4))
@@ -1079,7 +1095,10 @@ class Qwen35Test < Minitest::Test
                                           prompt_cache_layer: 63, checkpoints: false, mtp: true)
     assert graph.hidden_output
     labels = generic_labels(graph, graph.instance_variable_get(:@dispatches))
-    assert_operator labels.count('op0'), :>=, 3
+    norm_labels = labels.select { |label| label.start_with?('qwen35_norm_') }
+    assert_operator norm_labels.size, :>=, 3
+    assert_includes norm_labels, 'qwen35_norm_pack_scalar'
+    assert_includes norm_labels, 'qwen35_norm_scalar'
     assert_includes labels, 'op6'
     assert_includes labels, 'op13'
     assert_equal graph.instance_variable_get(:@dispatches), graph.send(:prompt_operations)
@@ -1095,7 +1114,7 @@ class Qwen35Test < Minitest::Test
     refute prompt.hidden_output
     head = Citron::Qwen35.new(model, [], 8192, logits: true, greedy: false, candidates: 0, batch: 1)
     labels = generic_labels(head, head.instance_variable_get(:@dispatches))
-    assert_equal ['op0', 'projection', 'projection'], labels
+    assert_equal ['qwen35_norm_pack_scalar', 'projection'], labels
   end
 
   def test_qwen35_mtp_head_graph_uses_normalized_input_without_norm
@@ -1114,7 +1133,8 @@ class Qwen35Test < Minitest::Test
     graph = Citron::Qwen35VerifierGraph.new(model, [63], 8192, batch: 32, checkpoints: false, mtp: true)
     assert graph.hidden_output
     labels = generic_labels(graph, graph.instance_variable_get(:@dispatches))
-    assert_includes labels, 'op0'
+    assert_includes labels, 'qwen35_norm_pack_scalar'
+    assert_includes labels, 'qwen35_norm_scalar'
     assert_includes labels, 'op13'
     calls = []
     Citron::Compute.stub(:output, ->(_ctx, offset, bytes) { calls << [offset, bytes] }) do
@@ -1129,7 +1149,8 @@ class Qwen35Test < Minitest::Test
     ops = graph.instance_variable_get(:@dispatches)
     labels = generic_labels(graph, ops)
     assert_includes labels, 'op46'
-    assert_includes labels, 'op0'
+    assert_includes labels, 'qwen35_norm_scalar'
+    assert_includes labels, 'qwen35_norm_pack_scalar'
     assert_includes labels, 'op4'
     assert_includes labels, 'op6'
     assert_includes labels, 'op13'
@@ -1230,6 +1251,6 @@ class Qwen35Test < Minitest::Test
     assert_equal [[graph.position*4, 4], [graph.instance_variable_get(:@penalty_input)*4, Citron::Sampling::HISTORY*4]], inputs
     assert_equal [:output, :head_ctx, graph.output*4, graph.output_size*4], calls.find { |call| call.first == :output }
     assert_equal [:grid, :head_ctx, 0, graph.instance_variable_get(:@dispatches).last[2].pack('L16'), 1, 1, 1], calls.find { |call| call.first == :grid && call[3].unpack1('L') == 42 }
-    assert_equal 4, calls.count { |call| call.first == :grid || call.first == :grid_unjoined }
+    assert_equal 3, calls.count { |call| call.first == :grid || call.first == :grid_unjoined }
   end
 end

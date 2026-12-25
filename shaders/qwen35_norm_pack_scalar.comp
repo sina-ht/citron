@@ -1,0 +1,62 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Scalar decode RMS norm and Q8 packing for a 5120-channel Qwen35 row.
+// 1024 invocations load and store cooperatively; the reduction keeps the
+// 64-lane order of the generic decode norm. The packing loop reproduces the
+// prepare kernel's 32-channel wave grouping and arithmetic exactly.
+layout(local_size_x=1024) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,weight,dest,qx,dim,eps; } p;
+shared float values[5120];
+shared float partial[64];
+shared float inv;
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+
+void main() {
+    uint tid=gl_LocalInvocationIndex;
+    [[unroll]] for(uint j=0;j<5;j++) {
+        uint i=j*1024+tid;
+        values[i]=readf(p.x+i);
+    }
+    barrier();
+    if(tid<64) {
+        float s=0;
+        [[unroll]] for(uint j=0;j<80;j++) {
+            float x=values[64*j+tid];
+            s+=x*x;
+        }
+        partial[tid]=s;
+    }
+    barrier();
+    if(tid<32) {
+        float s=partial[tid]+partial[tid+32];
+        s+=subgroupShuffleXor(s,16);
+        s+=subgroupShuffleXor(s,8);
+        s+=subgroupShuffleXor(s,4);
+        s+=subgroupShuffleXor(s,2);
+        s+=subgroupShuffleXor(s,1);
+        if(tid==0) inv=inversesqrt(s/float(p.dim)+uintBitsToFloat(p.eps));
+    }
+    barrier();
+    [[unroll]] for(uint j=0;j<5;j++) {
+        uint i=j*1024+tid;
+        float x=values[i]*inv*readf(p.weight+i);
+        values[i]=x;
+        w[p.dest+i]=floatBitsToUint(x);
+    }
+    barrier();
+    [[unroll]] for(uint j=0;j<5;j++) {
+        uint block=j*32+tid/32, lane=tid%32, channel=block*32+lane;
+        float x=values[channel];
+        float scale=subgroupClusteredMax(abs(x),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(x/scale));
+        int total=subgroupClusteredAdd(code,32);
+        uint q=p.qx+10*block;
+        uint bits=uint(code)&255;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(tid%32==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
+        if(tid%4==0) w[q+1+(tid%32)/4]=packed;
+    }
+}

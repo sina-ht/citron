@@ -1320,3 +1320,108 @@ warm; decode and MTP generation remain slower.
   3 / 7. Added Qwen35 tests for exact verify widths, BF16 partial tails, scalar width16 grids
   at160/192/224, coalesced672/700, half-plane partial256, verifier768; PromptCache tests for
   staged snapshots and fused MTP expectations. Native extension and shaders rebuilt.
+
+### 11.10 Scalar Qwen35 decode RMS norm and fused Q8 packing (Strix Halo)
+
+This pass adds a scalar decode RMS norm for 5120-channel Qwen35 rows and fuses it with the
+following Q8 packing when a projection consumes the normalized output. Ordinary decode now
+matches/beats Vulkan warm on medium/long and is within ~1% on hello/short; prompt eval beats
+Vulkan warm/warm2 on all prompts. MTP generation remains slower due acceptance/proposal
+divergence and presence-penalty discrepancy, not kernel throughput. The rows>1 scalar norm
+verification path was rejected after a long verify4 parity failure.
+
+- **Scalar norm kernel and fused packing.** `shaders/qwen35_norm_scalar.comp` uses 1024
+  invocations, five cooperative load/store iterations, and a 64-lane reduction order matching
+  the generic decode norm. `shaders/qwen35_norm_pack_scalar.comp` fuses the norm and Q8 packing
+  into one dispatch, reproducing the prepare kernel's 32-channel wave grouping and arithmetic.
+  Added build targets and workspace variants in `ext/citron/shaders.mk`; integrated scalar norm
+  in `lib/citron/qwen35.rb` (`attn_norm`, `post_attention_norm`, `output_norm`, MTP hidden output
+  norm) and `lib/citron/mtp.rb` (`hnorm`, `enorm`, `attn_norm`, `post_attention_norm`,
+  `head_input`). For rows == 1 the scalar norm is emitted, and when the next projection packs
+  the normalized output the fused norm+pack replaces norm+prepare. For rows > 1 `scalar_norm`
+  emits generic norm and prepare ops; prompt tails never use scalar norm.
+- **Kernel parity and tuning.** Direct kernel generic decode op0 vs scalar1024
+  `bytes_equal true maxdiff 0.0`; synthetic rows4 scalar vs generic scalar per row and prompt
+  rows4 vs scalar rows4 both `bytes_equal true`. Synthetic 129-dispatch norm benchmark: generic
+  op0 3.845 ms (0.0298 ms/disp), scalar128 1.026 ms, scalar256 0.651 ms, scalar512 0.459 ms,
+  scalar1024 0.353 ms (0.0027 ms/disp), all `bytes_equal true`. 2048 compile fails
+  `local_size too large`. Fused norm+pack synthetic benchmark: dest `bytes_equal true maxdiff
+  0.0`, qx `bytes_equal true maxdiff 0`; generic norm+prepare median 3.799 ms (0.0295 ms/disp)
+  vs fused norm+pack 0.467 ms (0.0036 ms/disp).
+- **Decode and verification parity.** Full scalar decode baseline generic norm vs scalar fused
+  `bytes_equal true`, top1 332 both; medium verify4 `bytes_equal true`, top1 198 both; long
+  verify4 `relL2 0 max 0`, top1 198 both, `bytes_equal true`.
+- **Rows>1 verification rejection.** All-rows scalar norm long prompt620 batch768 verify4 vs
+  baseline failed parity: `relL2 0.034284325 max 0.59515762 bytes_equal false`; rows1-only
+  variant matches baseline `relL2 0 max 0 bytes_equal true`. Direct synthetic prompt rows4
+  parity passes, so the root cause is likely graph layout/lifetime/direct-dispatch addressing
+  interaction under cached long tails; unresolved. Reverted rows>1 scalar norm to generic norm
+  and prepare; fused long verify4 now matches baseline `relL2 0 max 0 bytes_equal true`.
+- **Sequential ordinary profile and CLI.** Profile current fused ordinary medium: scalar step
+  wall 137.114 ms, total 206.280 ms, `qwen35_norm_pack_scalar` 0.549 ms, prepare 0.153 ms;
+  baseline fused: wall 140.132 ms, total 208.125 ms, generic op0 5.125 ms, prepare 0.290 ms.
+  Norm+prepare total current 0.702 ms vs baseline 5.415 ms (~4.7 ms saved). Decode profile
+  fused: norm_pack 0.548 ms count129 avg0.0042, prepare 0.125 ms count80 avg0.0016; scalar
+  norm-only rows1 profile norm 0.446 ms count129 avg0.0035, prepare 0.292 ms count209 avg0.0014;
+  baseline generic norm 5.139 ms count129 avg0.0398 plus prepare 0.292 ms. Fused norm+pack
+  reduces prepare count 209→80 and norm+prepare total 0.738→0.673 ms in decode profile.
+  Current fused ordinary CLI medians: hello13 prefill 0.171 s / 76.2 t/s, prompt eval
+  0.183–0.184 s / 70.8–70.9 t/s, decode 7.301–7.331 t/s; short20 prefill 0.202–0.203 s / 98.3–99.1 t/s, prompt
+  eval 0.215–0.217 s / 92.3–93.2 t/s, decode 7.323–7.347 t/s; medium170 prefill 0.700–0.705 s /
+  241.1–243.0 t/s, prompt eval 0.712–0.718 s / 236.8–238.9 t/s, decode 7.329–7.382 t/s;
+  long620 prefill 1.694–1.701 s / 364.4–366.1 t/s, prompt eval 1.706–1.714 s / 361.8–363.5 t/s,
+  decode 7.400–7.423 t/s. Baseline fused ordinary decode: hello 7.047–7.057, short 7.086–7.115,
+  medium 7.084–7.167, long 7.141–7.186 t/s; prompt eval hello 70.3–70.8, short 92.1–93.3,
+  medium 235.8–237.7, long 361.3–362.0 t/s. Current decode improves ~0.25–0.35 t/s (~3–4%) over
+  baseline; prompt eval improves slightly. Vulkan warm/warm2 ordinary: hello 7.347, short 7.352,
+  medium 7.342, long 7.331 t/s. Current median decode is 7.317/7.335/7.337/7.419 t/s, so it is
+  slightly below Vulkan on hello/short (~0.2–0.4%), matches medium, and beats long (~1.2%).
+  Current prompt eval beats Vulkan warm/warm2 on all prompts.
+- **Sequential MTP profile and CLI.** Profile current fused vs baseline fused: propose width2
+  14.852–14.880 ms vs 15.035–14.962 ms (saving 0.082–0.183 ms); width4 44.258–44.415 ms vs
+  44.616–44.380 ms (mixed, variance); draft norm_pack scalar 0.013 ms + scalar 0.007–0.008 ms +
+  prepare 0.005 ms vs baseline generic op0 0.197–0.212 ms + prepare 0.009 ms, saving ~0.19–0.20
+  ms per draft norm step; verify width4 141.349–141.433 ms vs 141.127–141.268 ms (variance);
+  commit 3.852–3.941 ms vs 3.974–4.124 ms. Current fused MTP CLI medians: medium170 prefill
+  0.749–0.750 s / 226.7–227.1 t/s, prompt eval 0.761–0.762 s / 223.1–223.3 t/s, generation
+  15.72/15.72 t/s, acceptance 21 rounds 44/63 accepted 3.000 emitted/round, draft 44.18–44.21 ms,
+  verify 143.09–143.15 ms, commit 3.45–3.54 ms; long620 prefill 1.750–1.755 s / 353.4–354.3 t/s,
+  prompt eval 1.763–1.767 s / 351.0–351.6 t/s, generation 14.91–15.07 t/s, acceptance 22 rounds
+  43/66 accepted 2.864 emitted/round, draft 43.54–44.24 ms, verify 144.03–144.15 ms, commit
+  2.48–3.56 ms. Baseline fused MTP: medium generation 15.77/15.73 t/s, draft 44.33–44.61 ms,
+  verify 142.94–143.06 ms, commit 2.93–3.02 ms; long generation 14.99/14.88 t/s, draft 44.29–44.81
+  ms, verify 144.02–144.21 ms, commit 2.72–3.41 ms. Current draft saves ~0.15–1.27 ms/round;
+  generation is roughly similar due commit/verify variance. Vulkan MTP64 warm: medium prompt eval
+  755.43 ms / 225.04 t/s, generation 3951.20 ms / 15.94 t/s, acceptance 42/63 mean len 3.00;
+  long prompt eval 1897.04 ms / 326.82 t/s, generation 3974.91 ms / 15.85 t/s, acceptance 42/62
+  mean len 3.00. Citron current medium prompt eval 223.1–223.3 t/s is slightly below Vulkan MTP64
+  warm (225.04) but beats Vulkan warm/opt7 (220.29/215.46); long 351.0–351.6 beats Vulkan MTP64
+  warm (326.82) and warm/opt7 (344.69). MTP generation remains slower: medium 15.72 vs 15.94
+  (~1.4% gap); long 14.91–15.07 vs 15.85 (~5–6% gap). Medium acceptance current 44/63 vs Vulkan
+  42/63, but per-round cost is slightly higher; long current 22 rounds 43/66 vs Vulkan 21 rounds
+  42/62, so the extra round and lower emitted/round dominate.
+- **Presence penalty and proposal divergence.** Presence penalty default 1.5 kept; Vulkan server
+  uses presence_penalty 0.0. Proposals penalty1.5 medium/long: 21 rounds 44/63 accepted 3.000,
+  text `"another matrix"`; penalty0 medium/long: 22 rounds 42/66 accepted 2.864, text `"third
+  matrix"`. Round2 pos2 Citron draft predicts 7620 vs Vulkan 15346; penalty0 output matches
+  Vulkan `"third matrix"` but proposals differ; penalty1.5 output differs. KV quantization ruled
+  out; BF16_RAW unchanged; activation quantization rejected. Unresolved.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  10 / 87, Qwen35 45 / 566, sampling 5 / 48, server 15 / 139, speculative 5 / 32, workspace
+  3 / 7. Added Qwen35 tests for scalar norm fused pack labels, rows>1 generic fallback in
+  verification widths, and MTP scalar norm labels; updated head/projection tests for fused
+  norm+pack reducing dispatch count. Native extension and shaders rebuilt.
+- **Remaining blockers / out-of-options.** Ordinary decode now matches/beats Vulkan warm on
+  medium/long and is within ~1% on hello/short; prompt eval beats Vulkan warm/warm2 on all
+  prompts. MTP generation remains slower due acceptance/proposal divergence and presence-penalty
+  discrepancy, not kernel throughput. Rows>1 scalar norm verification path rejected after long
+  verify4 parity failure; root cause unresolved. Server fusion transition `limit.zero` to
+  `limit>0` is untested. Earlier rejected options remain rejected: generalized int8 MMQ slower
+  than scalar packed-dot/F16 WMMA; RADV FP32 cooperative matrix crashes at pipeline creation;
+  quantization parity changes, activation quantization, BF16_RAW, scalar output tile4/half-plane
+  head, tile40/tile80/fused32/fused40, width8, row64 partial kernels, width64 scalar tile_matvec,
+  and wave32/wave64 mixed remain rejected. Head logits output projection is ~11 ms bandwidth-bound;
+  tail10 verify10 is ~105 ms; width160 bulk ~552 ms is dominated by prompt20 (224 ms), fused16
+  (205 ms), and half-plane partial256 (68 ms). No further feasible kernel optimization identified
+  for the remaining MTP gap; Vulkan's cooperative-matrix int8 MMQ path is not portable to RADV
+  here.
