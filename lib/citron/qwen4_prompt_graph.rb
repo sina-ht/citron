@@ -167,9 +167,13 @@ module Citron
     attr_writer :reference
     attr_reader :scratch_bytes, :tail_modes
 
+    # Qwen35 completion graphs share scratch at batch 768 on Strix Halo; verifier
+    # and MTP graphs keep their existing workspace threshold.
+    def shared_scratch_threshold = 1024
+
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,dynamic_tails:false,cached_tails:false,**options)
       @tail_modes = self.class.tail_modes(batch,prompt_tokens,dynamic:dynamic_tails,cached:cached_tails)
-      @shared_scratch = batch >= 1024 && !layers.empty?
+      @shared_scratch = batch >= shared_scratch_threshold && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?
         @bridge = 'workspace_entry' if layers.first == 12

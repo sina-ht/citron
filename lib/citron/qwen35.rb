@@ -293,6 +293,7 @@ module Citron
 
   class Qwen35CompletionGraph < Qwen35PromptGraph
     def full_mode_for(width) = @full_modes&.[](width)
+    def shared_scratch_threshold = 768
 
     private
 

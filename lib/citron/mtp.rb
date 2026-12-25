@@ -9,6 +9,7 @@ module Citron
   # feed eh_proj, a full-attention layer, dense FFN, and the shared LM head.
   class MtpGraph < Qwen35CompletionGraph
     attr_reader :h_input, :h_nextn
+    def shared_scratch_threshold = 1024
 
     def extra_inputs
       inputs = super

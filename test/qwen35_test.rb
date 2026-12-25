@@ -1022,6 +1022,18 @@ class Qwen35Test < Minitest::Test
     assert_raises(ArgumentError) { Citron::Qwen35.prefill_batch(100, model: model, looped: 'adapter') }
   end
 
+  def test_qwen35_completion_workspace_threshold_uses_batch768_shared_scratch
+    model = fake_model
+    completion = Citron::Qwen35CompletionGraph.new(model, [63], 8192, batch: 768, prompt_tokens: 170,
+                                                    prompt_cache_layer: 63, checkpoints: false, dynamic_tails: true)
+    assert_operator completion.workspace_bytes.to_i, :>, 0
+    verifier = Citron::Qwen35VerifierGraph.new(model, [63], 8192, batch: 768, checkpoints: false, mtp: true)
+    assert_nil verifier.workspace_bytes
+    mtp = Citron::MtpPrefillGraph.new(model, [64], 8192, batch: 768, prompt_tokens: 170,
+                                      prompt_cache_layer: 64, logits: false, checkpoints: false, dynamic_tails: true)
+    assert_nil mtp.workspace_bytes
+  end
+
   def test_qwen35_sampling_efforts_defaults_and_prompt_formatting
     assert_equal %w[low medium xhigh], Citron::Sampling.efforts('qwen35')
     assert_equal %w[low medium xhigh], Citron::Sampling.caps_efforts('qwen35')

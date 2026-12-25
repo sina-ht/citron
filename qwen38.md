@@ -1471,3 +1471,71 @@ generation while producing identical output to width 4 on tested prompts.
   rows>1 scalar norm verification path remains rejected after long verify4 parity failure;
   server fusion transition `limit.zero` to `limit>0` remains untested. Earlier rejected kernel
   options remain rejected; no further feasible kernel optimization identified for MTP.
+
+### 11.12 Strix Halo batch768 shared-scratch workspace threshold (Strix Halo)
+
+This pass adds a Strix Halo-specific workspace threshold for ordinary Qwen35 completion graphs:
+batch768 uses the shared-scratch two-buffer workspace path, while verifier and MTP graphs keep
+the existing batch1024 threshold. It reduces arena memory sharply at large context and improves
+ordinary decode throughput, with medium prompt eval improving and long prompt eval regressing
+slightly while still beating Vulkan warm/warm2.
+
+- **Shared-scratch threshold.** `PromptGraph#shared_scratch_threshold` defaults to 1024;
+  `Qwen35CompletionGraph` overrides it to 768, and `MtpGraph` overrides it back to 1024 so
+  verifier/MTP graphs and draft prefill graphs retain their existing non-workspace path and
+  parent-workspace compatibility. Qwen4 graphs remain at 1024. This is Strix Halo-specific
+  because the stock Qwen35 file fits Strix Halo's 74 GiB device-local heap; RX 7900 XTX cannot
+  hold the stock file anyway.
+- **Memory reduction.** At capacity 4096, batch768 arena drops from resident 27.514 GiB /
+  workspace 0 GiB to resident 26.425 GiB / workspace 0.132 GiB (~1.1 GiB saved). At capacity
+  262144, batch768 drops from resident 60.645 GiB / workspace 0 GiB to resident 35.288 GiB /
+  workspace 1.580 GiB (~23.8 GiB saved), leaving substantially more headroom in the Strix Halo
+  heap. Batch1024/2048 already used the workspace path and measured resident 35.288/35.291 GiB
+  plus workspace 1.980/3.583 GiB at 262144.
+- **Ordinary CLI benchmark (workspace threshold).** Medians: hello13 prefill 0.171 s / 76.0 t/s,
+  prompt eval 0.183–0.185 s / 70.1–71.0 t/s, decode 7.427–7.450 t/s (median 7.448); short20
+  prefill 0.202–0.204 s / 98.0–98.9 t/s, prompt eval 0.214–0.216 s / 92.4–93.3 t/s, decode
+  7.447–7.448 t/s; medium170 prefill 0.690–0.695 s / 244.7–246.4 t/s, prompt eval 0.702–0.708
+  s / 240.2–242.1 t/s, decode 7.460–7.511 t/s (median 7.473); long620 prefill 1.715–1.725 s /
+  359.4–361.5 t/s, prompt eval 1.727–1.737 s / 356.9–359.0 t/s, decode 7.450–7.486 t/s (median
+  7.466). Baseline non-workspace current code: hello decode 7.408–7.449 (median 7.410), short
+  7.411–7.428 (median 7.412), medium prompt eval 236.7–238.3 t/s (median 237.2) and decode
+  7.398–7.437 (median 7.402), long prompt eval 361.2–362.4 t/s (median 362.0) and decode
+  7.417–7.425 (median 7.418). Workspace threshold improves medium prompt eval ~+3.5–3.8 t/s
+  (~1.6%), regresses long prompt eval ~-3.4 t/s (~0.9%), and improves decode ~0.5–1.3% (hello/
+  short code unchanged, so part of their decode delta is run/clock variance). Against Vulkan
+  warm/warm2 ordinary (hello 7.347, short 7.352, medium 7.342, long 7.331 t/s; prompt eval hello
+  36.14/36.52, short 53.71/54.00, medium 231.97/233.30, long 354.90/356.17 t/s), current
+  workspace-threshold decode beats Vulkan warm/warm2 on all four prompts and prompt eval beats
+  Vulkan warm/warm2 on all four (long 356.9–359.0 vs 356.17 warm2, still slightly ahead).
+- **Server prompt-cache ordinary benchmark.** Workspace threshold ordinary prompt eval: hello
+  188.55 ms / 68.95 t/s, short 219.62 ms / 91.07 t/s, medium 707.02 ms / 240.45 t/s, long
+  1736.22 ms / 357.10 t/s. Prior non-workspace exact10: hello 187.76 / 69.24, short 218.54 /
+  91.51, medium 721.66 / 235.57, long 1705.58 / 363.51. Medium improves ~14.6 ms / +4.9 t/s;
+  long regresses ~30.6 ms / -6.4 t/s but still beats Vulkan warm2 1740.76 ms / 356.17 t/s by
+  ~4.5 ms. Repeat cached requests report `prompt_n=0`, `prompt_ms=0`, `cached_tokens=ids.size`;
+  emitted outputs identical. MTP server prompt eval remains on the non-workspace verifier path
+  and measured hello 203.28 ms / 63.95 t/s, short 224.26 ms / 89.18 t/s, medium 763.33 ms /
+  222.71 t/s, long 1763.05 ms / 351.66 t/s; outputs identical.
+- **Parity.** Workspace vs non-workspace ordinary prompt logits for medium170 and long620 were
+  byte-identical (`bytes_equal true`, identical token/logit pairs). Ordinary CLI greedy outputs
+  were identical across hello13, short20, medium170, and long620 at limits 12/64. MTP outputs
+  and acceptance remained unchanged because MTP graphs keep the non-workspace threshold.
+- **Investigated/rejected candidates.** Batch1024/2048 workspace path improved medium prompt
+  eval and decode but regressed long and prompt312/640/700 prompt eval; MTP batch1024 failed
+  parent workspace-size mismatch and with a separate prefill context measured slower verify/
+  generation and worse long prompt eval. MTP batch768 workspace path also slowed verify/
+  generation and long prompt eval. Tuning `AdaptiveWindow::RELATIVE_COST` for Strix Halo MTP
+  worsened short penalty1.5 throughput (12.53–12.56 vs 13.27 t/s). Scalar output width16 won
+  standalone output timing by 0.246 ms but actual ordinary decode/MTP draft was neutral/slower.
+  Scalar dense width16 standalone won at batches96/128/224 (especially attn_qkv), but full-graph
+  benefit is limited to uncommon coalesced tails and was not adopted.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  10 / 87, Qwen35 46 / 570, sampling 5 / 48, server 15 / 139, speculative 5 / 32, workspace
+  3 / 7. Added a Qwen35 test asserting batch768 completion graphs have nonzero workspace bytes
+  while verifier and MTP prefill graphs keep nil workspace bytes.
+- **Remaining blockers.** MTP proposal divergence/presence-penalty discrepancy remain unresolved;
+  rows>1 scalar norm verification path remains rejected after long verify4 parity failure;
+  server fusion transition `limit.zero` to `limit>0` remains untested. Earlier rejected kernel
+  options remain rejected; no further feasible kernel optimization identified beyond the
+  workspace threshold.
