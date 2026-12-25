@@ -20,8 +20,8 @@ module Citron
       @checkpoints = {}
       raise ArgumentError, '--mtp and --draft cannot be combined' if mtp && draft
       raise ArgumentError, '--mtp-width requires --mtp' if mtp_width && !mtp
-      raise ArgumentError, '--mtp-width must be between 2 and 8' if mtp && !(mtp_width || 4).between?(2,8)
-      @model, @vocab, @capacity, @draft, @gpu_index, @mtp, @mtp_width = model, vocab, capacity, draft, gpu_index, mtp, mtp_width || 4
+      raise ArgumentError, '--mtp-width must be between 2 and 8' if mtp && !(mtp_width || 5).between?(2,8)
+      @model, @vocab, @capacity, @draft, @gpu_index, @mtp, @mtp_width = model, vocab, capacity, draft, gpu_index, mtp, mtp_width || 5
     end
 
     def close

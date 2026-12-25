@@ -114,7 +114,7 @@ module Citron
         raise ArgumentError, '--mtp requires a qwen35 model' unless ModelSupport.qwen35?(@model)
         raise ArgumentError, '--mtp requires one nextn_predict_layers block' unless ModelSupport.meta(@model,'nextn_predict_layers') == 1
         raise ArgumentError, '--mtp and --draft cannot be combined' if draft
-        raise ArgumentError, '--mtp-width must be between 2 and 8' unless (mtp_width || 4).between?(2,8)
+        raise ArgumentError, '--mtp-width must be between 2 and 8' unless (mtp_width || 5).between?(2,8)
       elsif mtp_width
         raise ArgumentError, '--mtp-width requires --mtp'
       end

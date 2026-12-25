@@ -1425,3 +1425,49 @@ verification path was rejected after a long verify4 parity failure.
   (205 ms), and half-plane partial256 (68 ms). No further feasible kernel optimization identified
   for the remaining MTP gap; Vulkan's cooperative-matrix int8 MMQ path is not portable to RADV
   here.
+
+### 11.11 Default MTP width 5 closes the generation gap (Strix Halo)
+
+This pass changes the default MTP draft block width from 4 to 5 after a current-code width sweep
+and matched-width Vulkan comparison. Width 5 reduces rounds and beats Vulkan on medium/long
+generation while producing identical output to width 4 on tested prompts.
+
+- **Current-code width sweep.** Medium170 64-token medians: width2 11.63/11.62 t/s, width3
+  14.33/14.44, width4 15.64/15.68, width5 17.63/17.79 (adaptive window shortened 1 round),
+  width6 17.56/17.58, width8 15.35/15.51. Long620: width4 14.89/14.91, width5 15.86/15.89
+  (adaptive shortened 1), width6 14.78/14.74 (adaptive shortened 2). Smaller widths 2/3 are
+  slower; width5 is the best tradeoff. Fixed width5 (adaptive disabled) measured medium
+  17.89/17.86 and long 15.85/15.84, so adaptive shortening is roughly neutral.
+- **Default width 5 benchmark.** `mtp: true` without explicit width now uses 5:
+  medium170 prefill 0.742–0.755 s / 225.1–229.2 t/s, prompt eval 0.754–0.767 s / 221.5–225.6
+  t/s, generation 17.81–17.90 t/s, acceptance 17 rounds 48/67 accepted 3.706 emitted/round,
+  draft 58.77–59.13 ms, verify 145.08–145.14 ms, commit 3.14–3.80 ms; long620 prefill
+  1.750–1.752 s / 353.8–354.4 t/s, prompt eval 1.762–1.764 s / 351.4–351.9 t/s, generation
+  15.80–16.01 t/s, acceptance 19 rounds 47/75 accepted 3.316 emitted/round, draft 58.28–59.66 ms,
+  verify 146.12–146.66 ms, commit 2.70–3.49 ms. Width4 baseline was medium 15.72/15.71 and long
+  14.91/14.97 t/s, with 21/22 rounds.
+- **Matched-width Vulkan comparison.** Vulkan MTP64 warm with `--spec-draft-n-max 4` (width5):
+  medium prompt eval 749.08 ms / 226.94 t/s, generation 3895.28 ms / 16.17 t/s, draft_n76
+  accepted44 mean len3.32; long prompt eval 1807.87 ms / 342.95 t/s, generation 4028.82 ms /
+  15.64 t/s, draft_n73 accepted44 mean len3.32. Citron default width5 beats Vulkan width5 on
+  medium generation (17.81–17.90 vs 16.17, ~10–11%) and long generation (15.80–16.01 vs 15.64,
+  ~1–2.4%). Citron prompt eval is slightly below Vulkan width5 on medium (221.5–225.6 vs 226.94)
+  and beats it on long (351.4–351.9 vs 342.95). Against Vulkan width4 warm (medium 15.94, long
+  15.85), Citron width5 beats medium and matches/beats long.
+- **Output parity.** Width4 and width5 outputs were identical for hello13, short20, medium170,
+  and long620 at both presence penalties 1.5 and 0.0 (`width4==width5 true` for all eight cases).
+  Default presence penalty1.5 medium/long MTP matches ordinary greedy. Penalty0 medium MTP still
+  differs from ordinary/Vulkan full text (known proposal divergence); penalty0 long matches
+  ordinary. Width5 does not resolve proposal divergence.
+- **Default width changes.** `lib/citron/generation.rb`, `lib/citron/prompt_cache.rb`, and
+  `lib/citron/server.rb` now default MTP width to 5; `bin/citron --mtp-width` help says default 5.
+  PromptCache tests that explicitly pass `mtp_width: 4` remain unchanged; added a Qwen35 test
+  asserting the default PromptCache MTP width is 5.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  10 / 87, Qwen35 45 / 567, sampling 5 / 48, server 15 / 139, speculative 5 / 32, workspace
+  3 / 7.
+- **Remaining blockers.** MTP generation throughput gap is closed with default width5 against
+  matched-width Vulkan. Proposal divergence and presence-penalty discrepancy remain unresolved;
+  rows>1 scalar norm verification path remains rejected after long verify4 parity failure;
+  server fusion transition `limit.zero` to `limit>0` remains untested. Earlier rejected kernel
+  options remain rejected; no further feasible kernel optimization identified for MTP.

@@ -1209,6 +1209,9 @@ class Qwen35Test < Minitest::Test
     assert_raises(ArgumentError) { Citron::PromptCache.new(nil, nil, 32768, mtp: true, mtp_width: 9) }
     assert_raises(ArgumentError) { Citron::PromptCache.new(nil, nil, 32768, mtp_width: 4) }
     assert_raises(ArgumentError) { Citron::PromptCache.new(nil, nil, 32768, mtp: true, draft: 'x') }
+    cache = Citron::PromptCache.new(nil, nil, 32768, mtp: true)
+    assert_equal 5, cache.instance_variable_get(:@mtp_width)
+    cache.close
   end
 
   def test_qwen35_generation_temperature_starts_after_think_newline

@@ -46,7 +46,7 @@ module Citron
         raise ArgumentError, '--mtp requires a qwen35 model' unless ModelSupport.qwen35?(model)
         raise ArgumentError, '--mtp requires one nextn_predict_layers block' unless ModelSupport.meta(model,'nextn_predict_layers') == 1
         raise ArgumentError, '--mtp and --draft cannot be combined' if draft
-        raise ArgumentError, '--mtp-width must be between 2 and 8' unless (mtp_width || 4).between?(2,8)
+        raise ArgumentError, '--mtp-width must be between 2 and 8' unless (mtp_width || 5).between?(2,8)
         raise ArgumentError, 'MTP needs a prefill batch of at least 8' if prefill_batch && prefill_batch < 8
       elsif mtp_width
         raise ArgumentError, '--mtp-width requires --mtp'
@@ -68,7 +68,7 @@ module Citron
       looped = Weights.loop_adapter(looped) if looped
       raise ArgumentError, 'DFlash2 drafter is not supported for qwen35' if draft && ModelSupport.qwen35?(model)
       if mtp
-        speculative_mtp(model, vocab, ids, limit, mtp_width || 4, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
+        speculative_mtp(model, vocab, ids, limit, mtp_width || 5, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
       elsif draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
       else

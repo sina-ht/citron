@@ -45,7 +45,7 @@ parser = OptionParser.new do |opts|
   opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
   opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
   opts.on('--mtp', 'Use the model built-in MTP head as a native Qwen35 drafter (default off)') { mtp = true }
-  opts.on('--mtp-width N', Integer, 'MTP draft block width including anchor: 2 through 8 (default 4)') { |n| mtp_width = n }
+  opts.on('--mtp-width N', Integer, 'MTP draft block width including anchor: 2 through 8 (default 5)') { |n| mtp_width = n }
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
