@@ -98,16 +98,15 @@ module Citron
       record(0, heads, 0, x, weight_offset, out, dim, @eps)
       op = @dispatches.last
       if dim == @emb && heads == 1 && @emb == 5120
-        unit = row_unit(op, op) do |_stride, rows|
-          if rows == 1
-            qx = unit.state[:qx]
-            if qx
-              [[prompt_kernel('qwen35_norm_pack_scalar'), 1, [x, weight_offset, out, qx, dim, @eps]]]
-            else
-              [[prompt_kernel('qwen35_norm_scalar'), 1, [x, weight_offset, out, dim, @eps]]]
-            end
+        unit = row_unit(op, op) do |stride, rows|
+          qx = unit.state[:qx]
+          pack_op = unit.last
+          if qx && !pack_op.equal?(op)
+            params = [x, weight_offset, out, qx, dim, @eps, stride.(x), stride.(out), stride.(qx)]
+            [[prompt_kernel('qwen35_norm_pack_scalar'), 1, params, rows]]
+          elsif rows == 1
+            [[prompt_kernel('qwen35_norm_scalar'), 1, [x, weight_offset, out, dim, @eps]]]
           else
-            pack_op = unit.last
             entries = [[0, op[1], op[2]]]
             entries << [2, pack_op[1], pack_op[2]] unless pack_op.equal?(op)
             entries

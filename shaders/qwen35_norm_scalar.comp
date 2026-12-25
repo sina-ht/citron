@@ -9,7 +9,7 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,weight,dest,dim,eps; } p;
 shared float values[5120];
 shared float partial[64];
-shared float inv;
+shared float next_partial[64];
 
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 
@@ -22,25 +22,29 @@ void main() {
     barrier();
     if(tid<64) {
         float s=0;
-        [[unroll]] for(uint j=0;j<80;j++) {
-            float x=values[64*j+tid];
+        // Keep the generic decode norm's dynamic accumulation loop and
+        // storage-buffer reads so the GPU compiler produces the same
+        // floating-point grouping.
+        for(uint t=tid;t<p.dim;t+=64u) {
+            float x=readf(p.x+t);
             s+=x*x;
         }
         partial[tid]=s;
     }
     barrier();
-    if(tid<32) {
-        float s=partial[tid]+partial[tid+32];
-        s+=subgroupShuffleXor(s,16);
-        s+=subgroupShuffleXor(s,8);
-        s+=subgroupShuffleXor(s,4);
-        s+=subgroupShuffleXor(s,2);
-        s+=subgroupShuffleXor(s,1);
-        if(tid==0) inv=inversesqrt(s/float(p.dim)+uintBitsToFloat(p.eps));
-    }
+    // Reproduce the generic norm's 64-lane XOR butterfly reduction,
+    // independent of this pipeline's subgroup size, using ping-pong shared
+    // arrays across the masks 32,16,8,4,2,1.
+    if(tid<64) next_partial[tid]=partial[tid]+partial[tid^32u]; barrier();
+    if(tid<64) partial[tid]=next_partial[tid]+next_partial[tid^16u]; barrier();
+    if(tid<64) next_partial[tid]=partial[tid]+partial[tid^8u]; barrier();
+    if(tid<64) partial[tid]=next_partial[tid]+next_partial[tid^4u]; barrier();
+    if(tid<64) next_partial[tid]=partial[tid]+partial[tid^2u]; barrier();
+    if(tid<64) partial[tid]=next_partial[tid]+next_partial[tid^1u]; barrier();
+    if(tid<64) partial[tid]=inversesqrt(partial[tid]/float(p.dim)+uintBitsToFloat(p.eps));
     barrier();
     [[unroll]] for(uint j=0;j<5;j++) {
         uint i=j*1024+tid;
-        w[p.dest+i]=floatBitsToUint(values[i]*inv*readf(p.weight+i));
+        w[p.dest+i]=floatBitsToUint(values[i]*partial[tid%64]*readf(p.weight+i));
     }
 }

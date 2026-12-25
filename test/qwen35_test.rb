@@ -846,7 +846,7 @@ class Qwen35Test < Minitest::Test
     assert_equal [8, 7, 6, 5, 4, 3, 2], graph.instance_variable_get(:@verify).keys
   end
 
-  def test_qwen35_scalar_norm_keeps_generic_rows_for_verification_widths
+  def test_qwen35_scalar_norm_fuses_verification_rows
     model = fake_model
     graph = Citron::Qwen35VerifierGraph.new(model, [63], 8192, batch: 8, prompt_tokens: 98,
                                             prompt_cache_layer: 63, checkpoints: false, mtp: true)
@@ -855,7 +855,7 @@ class Qwen35Test < Minitest::Test
       graph.instance_variable_get(:@prompt_kernels)&.key(op[0])&.first || "kernel#{op[0]}"
     end
     refute_includes labels4, 'qwen35_norm_scalar'
-    refute_includes labels4, 'qwen35_norm_pack_scalar'
+    assert_includes labels4, 'qwen35_norm_pack_scalar'
     assert_includes labels4, 'decode_qwen4_prompt'
     assert_includes labels4, 'prepare_prompt'
   end

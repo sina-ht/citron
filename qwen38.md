@@ -1539,3 +1539,75 @@ slightly while still beating Vulkan warm/warm2.
   server fusion transition `limit.zero` to `limit>0` remains untested. Earlier rejected kernel
   options remain rejected; no further feasible kernel optimization identified beyond the
   workspace threshold.
+
+### 11.13 Rows>1 fused scalar norm parity fix and verify/MTP benchmark (Strix Halo)
+
+This pass resolves the long verify4 parity failure that blocked rows>1 fused scalar norm and
+packing, enabling fused norm+Q8 packing for verification rows. The fix changes the initial RMS
+accumulation loop to match the generic decode norm's dynamic storage-buffer loop; the ping-pong
+XOR32 reduction itself was already correct. Long verify4 and verify5 parity now pass byte-for-byte,
+and MTP verify rounds save ~4–5 ms/round.
+
+- **Root cause.** The generic decode norm's initial accumulation uses a dynamic loop
+  `for(uint t=lane;t<p.d;t+=64)` reading the storage buffer directly. The scalar/fused shaders
+  used an unrolled constant loop reading shared-memory `values[64*j+tid]`. On RADV the two loop
+  forms produce slightly different floating-point grouping/FMA behavior, yielding a one-ulp RMS
+  total difference; the ping-pong XOR32 reduction stages themselves match the generic norm's
+  64-lane XOR butterfly totals. The earlier lane-specific-inverse hypothesis was an artifact of
+  extracting inverse ratios from rounded output channels, not actual per-lane totals.
+- **Shader fix.** `shaders/qwen35_norm_scalar.comp` and `shaders/qwen35_norm_pack_scalar.comp`
+  now compute the initial partial sums with the generic norm's dynamic loop reading storage
+  buffer words directly (`readf(p.x+t)` / `readf(px+t)`), keeping the ping-pong XOR32 reduction
+  and cooperative load/store/packing loops. Plain and workspace SPVs rebuilt via `rake shaders`.
+- **Direct kernel parity.** Generic norm+prepare vs fused norm+pack rows4 on layer26 dynamic-true
+  and dynamic-false activations: dest `bytes_equal true maxdiff 0.0`, qx `bytes_equal true
+  maxdiff 0`; scalar rows1 vs generic rows1 `bytes_equal true maxdiff 0.0`. Synthetic rows4
+  direct, big, extreme, and rows5 direct tests all match bytes_equal true / maxdiff 0; verify4
+  batch768 medium matches bytes_equal true.
+- **Full graph parity.** Long verify4 dynamic-true cached-true `relL2 0 max 0 top1 198/198
+  bytes_equal true`; long verify4 dynamic-true cached-false `relL2 0 max 0 bytes_equal true`;
+  long verify4 dynamic-false nocached `relL2 0 max 0 bytes_equal true`; verify5 medium/long
+  cached false/true all `relL2 0.0 max 0.0 bytes_equal true`; medium rows1 decode/verify4
+  `bytes_equal true`; long rows1-only verify4 `bytes_equal true`. Baseline generic rows vs
+  current fused rows MTP outputs identical for medium/long at presence penalties 1.5 and 0.0
+  (rounds accepted 49/68 medium, 47/76 long, emitted 64, same text).
+- **Verification/MTP timing.** Profile current fused width4 verify wall 136.948 ms vs baseline
+  generic rows 141.251 ms (~4.3 ms saved, ~3.0%); width5 generation verify ms/round current
+  medium 143.549/143.372 vs baseline 145.373/144.896, long current 144.571/152.279 vs baseline
+  146.412/146.251 (run variance on long). Width5 generation emitted tokens/s current medium
+  18.01/18.13 vs baseline 17.74/17.91; long current 16.00/15.46 vs baseline 15.83/15.95 (outputs
+  identical). Current width5 medium prompt eval 0.757/0.754 s / 224.5/225.4 t/s vs Vulkan width5
+  warm 749.08 ms / 226.94 t/s; long prompt eval 1.766/1.752 s / 351.1/353.8 t/s vs Vulkan width5
+  warm 1807.87 ms / 342.95 t/s. Current medium generation 18.01–18.13 t/s beats Vulkan width5
+  warm 16.17 t/s; long 16.00/15.46 vs Vulkan 15.64 t/s (one run beats, one regresses). Medium
+  prompt eval remains slightly below Vulkan width5; long prompt eval beats it.
+- **Ordinary prefill/decode benchmark.** Current ordinary CLI medium170 prefill 0.690 s /
+  246.5 t/s, prompt eval 0.702–0.703 s / 241.7–242.2 t/s, decode 7.417–7.456 t/s; long620
+  prefill 1.708–1.712 s / 362.2–363.0 t/s, prompt eval 1.720–1.725 s / 359.5–360.5 t/s, decode
+  7.421–7.424 t/s. Vulkan ordinary warm/warm2: medium prompt eval 733.77 ms / 231.68 t/s (warm2
+  728.67 / 233.30), long 1747.665 ms / 354.76 t/s (warm2 1740.76 / 356.17); Vulkan ordinary
+  decode medium/long 7.328/7.324 t/s. Current ordinary prompt eval beats Vulkan on medium and
+  long; decode beats Vulkan ordinary on both. Ordinary profile trunk scalar 122.808 ms medium /
+  123.366 ms long, trunk+head scalar 133.969/134.948 ms, head scalar 11.991/12.128 ms.
+- **Tests.** Updated Qwen35 verification-width test from generic rows fallback to fused
+  `qwen35_norm_pack_scalar`. Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23,
+  PromptCache 10 / 87, Qwen35 46 / 570, sampling 5 / 48, server 15 / 139, speculative 5 / 32,
+  workspace 3 / 7.
+- **Rejected experiments.** Partial WMMA panel/wave skip parity exact across widths
+  288/416/480/544/608/672/704/736 for dense256/fused128/halfplanes128/256, but standalone timing
+  slower/mixed; reverted shaders and rebuilt partial variants/workspace. Earlier rejected options
+  remain rejected (generalized int8 MMQ, RADV FP32 cooperative matrix crash, quantization parity
+  changes, activation quantization, BF16_RAW, scalar output tile4/half-plane head, tile40/tile80/
+  fused32/fused40, width8, row64 partial kernels, width64 scalar tile_matvec, wave32/wave64
+  mixed, batch1024/2048 workspace path mixed, MTP batch768 workspace path slower, adaptive seed
+  tuning worse short penalty1.5, scalar output width16 actual graph neutral/slower, scalar dense
+  width16 uncommon tails not adopted). Long prompt prefill optimization beyond workspace
+  threshold exhausted/rejected; workspace threshold long prompt eval slightly regresses but beats
+  Vulkan warm2.
+- **Remaining blockers.** MTP proposal divergence/presence-penalty discrepancy remains unresolved
+  (penalty0 medium differs from ordinary/Vulkan full text; penalty1.5 medium/long text differs
+  from Vulkan); server fusion transition `limit.zero` to `limit>0` remains untested. If further
+  optimization is pursued, weakening parity conditions (e.g. accepting relL2 ~0.034/top1 same for
+  rows>1 scalar norm) is no longer needed for verification rows because exact bytes_equal parity
+  now passes; remaining tradeoffs are MTP proposal/presence divergence and server fusion
+  transition validation.

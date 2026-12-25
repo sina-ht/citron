@@ -8,43 +8,48 @@
 // prepare kernel's 32-channel wave grouping and arithmetic exactly.
 layout(local_size_x=1024) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint x,weight,dest,qx,dim,eps; } p;
+layout(push_constant) uniform Params { uint x,weight,dest,qx,dim,eps,x_stride,dest_stride,qx_stride; } p;
 shared float values[5120];
 shared float partial[64];
-shared float inv;
+shared float next_partial[64];
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 
 void main() {
-    uint tid=gl_LocalInvocationIndex;
+    uint tid=gl_LocalInvocationIndex, token=gl_WorkGroupID.y;
+    uint px=p.x+token*p.x_stride, pdest=p.dest+token*p.dest_stride, pqx=p.qx+token*p.qx_stride;
     [[unroll]] for(uint j=0;j<5;j++) {
         uint i=j*1024+tid;
-        values[i]=readf(p.x+i);
+        values[i]=readf(px+i);
     }
     barrier();
     if(tid<64) {
         float s=0;
-        [[unroll]] for(uint j=0;j<80;j++) {
-            float x=values[64*j+tid];
+        // Keep the generic decode norm's dynamic accumulation loop and
+        // storage-buffer reads so the GPU compiler produces the same
+        // floating-point grouping.
+        for(uint t=tid;t<p.dim;t+=64u) {
+            float x=readf(px+t);
             s+=x*x;
         }
         partial[tid]=s;
     }
     barrier();
-    if(tid<32) {
-        float s=partial[tid]+partial[tid+32];
-        s+=subgroupShuffleXor(s,16);
-        s+=subgroupShuffleXor(s,8);
-        s+=subgroupShuffleXor(s,4);
-        s+=subgroupShuffleXor(s,2);
-        s+=subgroupShuffleXor(s,1);
-        if(tid==0) inv=inversesqrt(s/float(p.dim)+uintBitsToFloat(p.eps));
-    }
+    // Reproduce the generic norm's 64-lane XOR butterfly reduction,
+    // independent of this pipeline's subgroup size, using ping-pong shared
+    // arrays across the masks 32,16,8,4,2,1.
+    if(tid<64) next_partial[tid]=partial[tid]+partial[tid^32u]; barrier();
+    if(tid<64) partial[tid]=next_partial[tid]+next_partial[tid^16u]; barrier();
+    if(tid<64) next_partial[tid]=partial[tid]+partial[tid^8u]; barrier();
+    if(tid<64) partial[tid]=next_partial[tid]+next_partial[tid^4u]; barrier();
+    if(tid<64) next_partial[tid]=partial[tid]+partial[tid^2u]; barrier();
+    if(tid<64) partial[tid]=next_partial[tid]+next_partial[tid^1u]; barrier();
+    if(tid<64) partial[tid]=inversesqrt(partial[tid]/float(p.dim)+uintBitsToFloat(p.eps));
     barrier();
     [[unroll]] for(uint j=0;j<5;j++) {
         uint i=j*1024+tid;
-        float x=values[i]*inv*readf(p.weight+i);
+        float x=values[i]*partial[tid%64]*readf(p.weight+i);
         values[i]=x;
-        w[p.dest+i]=floatBitsToUint(x);
+        w[pdest+i]=floatBitsToUint(x);
     }
     barrier();
     [[unroll]] for(uint j=0;j<5;j++) {
@@ -53,7 +58,7 @@ void main() {
         float scale=subgroupClusteredMax(abs(x),32)/127.0;
         int code=scale==0 ? 0 : int(roundEven(x/scale));
         int total=subgroupClusteredAdd(code,32);
-        uint q=p.qx+10*block;
+        uint q=pqx+10*block;
         uint bits=uint(code)&255;
         uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
         if(tid%32==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
