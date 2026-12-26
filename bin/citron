@@ -69,6 +69,7 @@ parser = OptionParser.new do |opts|
     server_options[:cache_ram] = v
   end
   opts.on('--model-id NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
+  opts.on('--progress-report', 'Report prompt processing progress to stderr (llama-server style, default off)') { server_options[:progress_report] = true }
   opts.on('--mmproj FILE', 'Accept images, encoded with this vision projector GGUF (default off)') do |file|
     raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(file)
     server_options[:mmproj] = file

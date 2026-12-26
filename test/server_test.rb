@@ -33,7 +33,9 @@ class ServerTest < Minitest::Test
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
         generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
           yield sampling, seed, limit if block_given?
-          timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
+          fresh = ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0)
+          timings.start_prompt(fresh, @cache.cached_tokens)
+          timings.advance_prompt(fresh) if fresh.positive?
           timings.finish_prompt
           pieces.each_index(&emit) unless limit.zero?
         end
@@ -118,6 +120,32 @@ class ServerTest < Minitest::Test
       assert_in_delta 1_000.0 / final['prompt_ms'], final['prompt_per_second']
     end
     assert_match(/prefill 1 tokens .*1 cached; decode 3 tokens/, log)
+  end
+
+  def test_progress_report_is_opt_in_stderr
+    _, log = capture_io do
+      request({prompt:'Hi'}, '/v1/completions', pieces:['x'])
+    end
+    refute_match(/prompt processing/, log)
+    @server.instance_variable_set(:@progress_report, true)
+    _, log = capture_io do
+      request({prompt:'Hi'}, '/v1/completions', pieces:['x'])
+    end
+    assert_match(/prompt processing, n_tokens =\s+2, progress = 1\.00, t = .* s \/ .* tokens per second/, log)
+  end
+
+  def test_progress_report_and_stream_progress_are_both_emitted
+    @server.instance_variable_set(:@progress_report, true)
+    _, log = capture_io do
+      _, body = request({prompt:'Hi', stream:true, return_progress:true}, '/v1/completions', pieces:['x'])
+      events = body.scan(/^data: (\{.*\})$/).flatten.map { |line| JSON.parse(line) }
+      progress = events.select { |event| event['prompt_progress'] }
+      assert_equal 3, progress.size
+      assert_equal 0, progress.first['prompt_progress']['processed']
+      assert_equal 2, progress.last['prompt_progress']['total']
+      assert_equal 2, progress.last['prompt_progress']['processed']
+    end
+    assert_match(/prompt processing, n_tokens =\s+2, progress = 1\.00/, log)
   end
 
   def test_prompt_and_function_call

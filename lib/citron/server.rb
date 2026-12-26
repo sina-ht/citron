@@ -102,8 +102,10 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   mmproj: nil, model_id: nil, reasoning: nil, seed: nil, max_output_tokens: nil, mtp: false, mtp_width: nil, **sampling_options)
+                   mmproj: nil, model_id: nil, reasoning: nil, seed: nil, max_output_tokens: nil, mtp: false, mtp_width: nil,
+                   progress_report: false, **sampling_options)
       @seed, @max_output_tokens = seed, max_output_tokens
+      @progress_report = progress_report
       @sampling_options = sampling_options
       @model = GGUF.new(path)
       @architecture = ModelSupport.architecture(@model)
@@ -303,6 +305,7 @@ module Citron
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       timings = Timings.new
+      timings.on_progress = method(:report_progress) if @progress_report
       generate = proc do |&emit|
         @slot.synchronize do
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
@@ -321,6 +324,18 @@ module Citron
       end
     end
 
+    # llama-server-style prompt processing progress line.
+    def report_progress(fields)
+      fresh = fields[:processed] - fields[:cache]
+      return unless fresh.positive?
+      total = fields[:total]
+      progress = total.positive? ? fields[:processed].to_f / total : 0.0
+      seconds = fields[:time_ms] / 1000.0
+      tokens_per_second = fields[:time_ms].positive? ? 1000.0 * fresh / fields[:time_ms] : 0.0
+      warn format("prompt processing, n_tokens = %6d, progress = %.2f, t = %6.2f s / %.2f tokens per second",
+                  fresh, progress, seconds, tokens_per_second)
+    end
+
     def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil)
       res['Content-Type'] = 'text/event-stream'
       res['Cache-Control'] = 'no-cache'
@@ -336,7 +351,9 @@ module Citron
         chunk.call(:role, 'assistant', nil) if chat
         # With return_progress, report prefill progress as llama-server does.
         if progress
+          previous = progress.on_progress
           progress.on_progress = lambda do |fields|
+            previous&.call(fields)
             choice = chat ? {delta: {}} : {text: ''}
             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
           end
