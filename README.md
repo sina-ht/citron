@@ -1,5 +1,7 @@
 **Ports to other hardware, including macOS, are available; see the [wiki](https://github.com/kazuho/citron/wiki).**
 
+** This fork is a port for Strix Halo and Qwen 3.8 (Qwen 3.5 series); see the [porting document](qwen38.md). **
+
 # Citron
 
 Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response). Other RDNA3 cards are supported, provided that they have enough memory.
