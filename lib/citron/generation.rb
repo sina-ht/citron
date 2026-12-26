@@ -10,7 +10,7 @@ module Citron
 
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil,
-            mtp: false, mtp_width: nil, **sampling_options)
+            mtp: false, mtp_width: nil, rope_options: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       start = clock
       model = GGUF.new(path)
@@ -23,7 +23,7 @@ module Citron
       generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
                seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
                dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive,
-               mtp: mtp, mtp_width: mtp_width) do |id|
+               mtp: mtp, mtp_width: mtp_width, rope_options: rope_options) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
         STDOUT.flush
       end
@@ -37,8 +37,9 @@ module Citron
 
     def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
-                 dflash2_adaptive: nil, mtp: false, mtp_width: nil, start: clock, &emit)
+                 dflash2_adaptive: nil, mtp: false, mtp_width: nil, rope_options: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
+      ModelSupport.validate_rope_options(rope_options)
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
       end
@@ -68,11 +69,11 @@ module Citron
       looped = Weights.loop_adapter(looped) if looped
       raise ArgumentError, 'DFlash2 drafter is not supported for qwen35' if draft && ModelSupport.qwen35?(model)
       if mtp
-        speculative_mtp(model, vocab, ids, limit, mtp_width || 5, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
+        speculative_mtp(model, vocab, ids, limit, mtp_width || 5, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, rope_options: rope_options, &emit)
       elsif draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, rope_options: rope_options, &emit)
       else
-        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
+        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, rope_options: rope_options, &emit)
       end
     end
 
@@ -99,15 +100,15 @@ module Citron
       end
     end
 
-    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
+    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, rope_options:)
       layers = ModelSupport.layers(model)
       embedding_class = ModelSupport.embedding_class(model)
       embedding = embedding_class.new(model)
-      graphs = ModelSupport.completion_graph_class(model).groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size,prompt_cache_layer:layers-1,dynamic_tails:true)
+      graphs = ModelSupport.completion_graph_class(model).groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size,prompt_cache_layer:layers-1,dynamic_tails:true,rope_options:rope_options)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
-      graphs << ModelSupport.model_class(model).new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+      graphs << ModelSupport.model_class(model).new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling, rope_options: rope_options)
       phase = LangFixPhase.new(vocab,ids) if langfix
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
@@ -251,13 +252,13 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
+    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:, rope_options:)
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1,dynamic_tails:true) do |v|
+      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1,dynamic_tails:true,rope_options:rope_options) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
           start = clock
@@ -303,7 +304,7 @@ module Citron
         end
       end
     end
-    def speculative_mtp(model, vocab, ids, limit, width, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
+    def speculative_mtp(model, vocab, ids, limit, width, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, rope_options:)
       lifetime = Compute::Lifetime.new
       rng, draft_rng = Random.new(seed), Random.new(seed ^ 0x85ebca6b)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
@@ -311,9 +312,9 @@ module Citron
       history = ids.last(Sampling::HISTORY+1)[0...-1] if sampling.penalties?
       Qwen4Verifier.open(model, capacity, gpu_index: gpu_index, langfix: langfix, candidates: candidates, sampling: sampling,
                          taps: [], looped: looped, batch: batch, device_features: false, prompt_tokens: ids.size, mtp: true,
-                         dynamic_tails: true) do |v|
+                         dynamic_tails: true, rope_options: rope_options) do |v|
         drafter = MtpDrafter.new(model, capacity, batch, ids.size, gpu_index: gpu_index, lifetime: lifetime,
-                                 width: width, parent: v.parent_context, candidates: candidates, dynamic_tails: true)
+                                 width: width, parent: v.parent_context, candidates: candidates, dynamic_tails: true, rope_options: rope_options)
         warn "#{v.device}, MTP width #{width}"
         start = clock
         final_width = nil

@@ -11,10 +11,12 @@ module Citron
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, images: nil, mtp: false, mtp_width: nil)
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, images: nil, mtp: false, mtp_width: nil, rope_options: nil)
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
+      @rope_options = rope_options || {}
+      ModelSupport.validate_rope_options(@rope_options)
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
       @checkpoints = {}
@@ -153,7 +155,7 @@ module Citron
       tokens = ModelSupport.qwen35?(@model) ? prompt_tokens : @capacity
       batch = ModelSupport.prefill_batch(tokens, model: @model, capacity: @capacity, verifier: !!@draft || @mtp, looped: @looped)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty,@mtp,@mtp_width]
+      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty,@mtp,@mtp_width,@rope_options]
       return if key == @configuration
       park(@session_limit) if @target
       release_graph
@@ -162,18 +164,18 @@ module Citron
       if @mtp
         Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                            taps:[],batch:batch,ordinary:false,looped:@looped,device_features:true,lifetime:@lifetime,
-                           prompt_tokens:prompt_tokens,mtp:true,dynamic_tails:dynamic_tails,cached_tails:true) do |target|
+                           prompt_tokens:prompt_tokens,mtp:true,dynamic_tails:dynamic_tails,cached_tails:true,rope_options:@rope_options) do |target|
           @target = target
           target.images = @images if @images
           @drafter = MtpDrafter.new(@model,@capacity,batch,prompt_tokens,gpu_index:@gpu_index,lifetime:@lifetime,
                                     width:@mtp_width,images:@images,parent:target.parent_context,candidates:candidates,
-                                    dynamic_tails:dynamic_tails,cached_tails:true)
+                                    dynamic_tails:dynamic_tails,cached_tails:true,rope_options:@rope_options)
         end
       else
         draft = DraftGraph.new(@draft,8,target:@model) if @draft
         Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                            taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                           lifetime:@lifetime,prompt_tokens:prompt_tokens,dynamic_tails:dynamic_tails,cached_tails:true) do |target|
+                           lifetime:@lifetime,prompt_tokens:prompt_tokens,dynamic_tails:dynamic_tails,cached_tails:true,rope_options:@rope_options) do |target|
           @target = target
           target.images = @images if @images
           draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }

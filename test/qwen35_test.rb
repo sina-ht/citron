@@ -860,6 +860,53 @@ class Qwen35Test < Minitest::Test
     assert_includes labels4, 'prepare_prompt'
   end
 
+  def test_qwen35_yarn_rope_scaling_params
+    opts = {rope_scaling_type: 'yarn', rope_scale: 4.0, yarn_orig_ctx: 262144,
+            yarn_ext_factor: 1.0, yarn_attn_factor: 1.0, yarn_beta_slow: 1.0, yarn_beta_fast: 32.0}
+    graph = Citron::Qwen35.new(fake_model, [3], 8192, batch: 1, checkpoints: false, rope_options: opts)
+    op = graph.instance_variable_get(:@dispatches).find { |kernel, _, args| kernel == 0 && args.first == 5 }
+    assert op
+    words = op[2]
+    assert_in_delta 0.25, [words[10]].pack('L<').unpack('e')[0], 1e-6
+    assert_in_delta 1.0, [words[11]].pack('L<').unpack('e')[0], 1e-6
+    assert_in_delta 1.0 + 0.1 * Math.log(4.0), [words[12]].pack('L<').unpack('e')[0], 1e-6
+    assert_equal 14 | (22 << 8), words[13]
+    assert_equal 0, words[14]
+    assert_equal 0, words[15]
+  end
+
+  def test_qwen35_default_rope_params_are_plain
+    graph = Citron::Qwen35.new(fake_model, [3], 8192, batch: 1, checkpoints: false)
+    op = graph.instance_variable_get(:@dispatches).find { |kernel, _, args| kernel == 0 && args.first == 5 }
+    assert op
+    words = op[2]
+    assert_in_delta 1.0, [words[10]].pack('L<').unpack('e')[0], 1e-6
+    assert_in_delta 0.0, [words[11]].pack('L<').unpack('e')[0], 1e-6
+    assert_in_delta 1.0, [words[12]].pack('L<').unpack('e')[0], 1e-6
+  end
+
+  def test_qwen35_rope_scaling_metadata_is_read
+    base = fake_model
+    meta = base.metadata.merge(
+      'qwen35.rope.scaling.type' => 'yarn',
+      'qwen35.rope.scaling.factor' => 4.0,
+      'qwen35.rope.scaling.original_context_length' => 262144,
+      'qwen35.rope.scaling.yarn_ext_factor' => 1.0,
+      'qwen35.rope.scaling.yarn_attn_factor' => 1.0,
+      'qwen35.rope.scaling.yarn_beta_fast' => 32.0,
+      'qwen35.rope.scaling.yarn_beta_slow' => 1.0
+    )
+    model = FakeModel.new(meta, base.tensors, base.path)
+    graph = Citron::Qwen35.new(model, [3], 8192, batch: 1, checkpoints: false)
+    op = graph.instance_variable_get(:@dispatches).find { |kernel, _, args| kernel == 0 && args.first == 5 }
+    assert op
+    words = op[2]
+    assert_in_delta 0.25, [words[10]].pack('L<').unpack('e')[0], 1e-6
+    assert_in_delta 1.0, [words[11]].pack('L<').unpack('e')[0], 1e-6
+    assert_in_delta 1.0 + 0.1 * Math.log(4.0), [words[12]].pack('L<').unpack('e')[0], 1e-6
+    assert_equal 14 | (22 << 8), words[13]
+  end
+
   def test_plain_embedding_gathers_single_shard_rows
     Tempfile.create('qwen35-emb') do |file|
       file.write("\0" * (34 * 4))

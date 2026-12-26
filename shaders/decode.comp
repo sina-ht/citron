@@ -48,6 +48,7 @@ void put(uint at, float x) { w[at] = floatBitsToUint(x); }
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 float silu(float x) { return x * sigmoid(x); }
 #include "wave_sum64.glsl"
+#include "rope_yarn.glsl"
 void norm() {
     uint base = p.a + row*p.d;
     float ss = 0;
@@ -150,6 +151,11 @@ void rope_norm() {
     uvec3 rp=uvec3(w[p.g],w[p.g+1],w[p.g+2]);
 #endif
     uint dim=p.e, base=p.a+row*p.d, rot=p.f;
+    float freq_base=uintBitsToFloat(p.i);
+    float freq_scale=uintBitsToFloat(p.j), ext_factor=uintBitsToFloat(p.k);
+    float attn_factor=uintBitsToFloat(p.l);
+    uint corr_packed=p.m;
+    float corr_low=float(corr_packed&255u), corr_high=float((corr_packed>>8)&255u);
     float ss=0;
     for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
     float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
@@ -158,12 +164,14 @@ void rope_norm() {
         if(t<rot) {
             uint pair=t%(rot/2), other= t<rot/2 ? t+rot/2 : t-rot/2;
 #ifdef QWEN4
-            float theta=float(rp[pair%3])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+            float theta_extrap=float(rp[pair%3])*pow(freq_base,-2.0*float(pair)/float(rot));
 #else
-            float theta=float(w[p.g])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+            float theta_extrap=float(w[p.g])*pow(freq_base,-2.0*float(pair)/float(rot));
 #endif
+            float cos_theta, sin_theta;
+            rope_yarn_angle(theta_extrap,pair,freq_scale,ext_factor,attn_factor,corr_low,corr_high,cos_theta,sin_theta);
             float y=readf(base+other)*readf(p.b+other)*inv;
-            x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
+            x=x*cos_theta+(t<rot/2 ? -y : y)*sin_theta;
         }
         put(p.c+row*dim+t,x);
     }

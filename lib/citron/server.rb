@@ -103,9 +103,11 @@ module Citron
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
                    mmproj: nil, model_id: nil, reasoning: nil, seed: nil, max_output_tokens: nil, mtp: false, mtp_width: nil,
-                   progress_report: false, **sampling_options)
+                   progress_report: false, rope_options: nil, **sampling_options)
       @seed, @max_output_tokens = seed, max_output_tokens
       @progress_report = progress_report
+      @rope_options = rope_options || {}
+      ModelSupport.validate_rope_options(@rope_options)
       @sampling_options = sampling_options
       @model = GGUF.new(path)
       @architecture = ModelSupport.architecture(@model)
@@ -134,7 +136,7 @@ module Citron
         raise ArgumentError, 'unsupported image token ID' unless image_token == Images::TOKEN
         @images = Images.new(mmproj,@vocab,ModelSupport.meta(@model,'embedding_length'))
       end
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@images,mtp:mtp,mtp_width:mtp_width)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@images,mtp:mtp,mtp_width:mtp_width,rope_options:@rope_options)
       @slot = Mutex.new
       @created = Time.now.to_i
     end

@@ -1611,3 +1611,50 @@ and MTP verify rounds save ~4–5 ms/round.
   rows>1 scalar norm) is no longer needed for verification rows because exact bytes_equal parity
   now passes; remaining tradeoffs are MTP proposal/presence divergence and server fusion
   transition validation.
+
+### 11.14 Qwen3.8 YaRN and linear RoPE scaling support (Strix Halo)
+
+This pass adds YaRN/linear RoPE scaling to Citron's Qwen3.8/Qwen4 multimodal RoPE paths, using
+GGUF metadata defaults and llama.cpp-compatible CLI/server overrides. The stock Qwen3.8 file has
+no `rope.scaling.*` metadata, so its default remains plain RoPE; YaRN can be enabled with
+`--rope-scaling yarn --rope-scale N` and the YaRN options.
+
+- **Shaders.** Added `shaders/rope_yarn.glsl` with `rope_yarn_ramp` and `rope_yarn_angle`
+  matching llama.cpp's YaRN interpolation/extrapolation and magnitude scaling. `decode.comp`
+  `rope_norm` and `qwen4_pool.glsl` `write_pool` now unpack frequency scale, extrapolation factor,
+  attention magnitude, and packed correction dims from the existing 16-word push-constant layout.
+  `qwen4_pool_prompt.comp` and `qwen4_ops.glsl` carry the same params for prompt/decode pool
+  rotation. `ext/citron/shaders.mk` adds `rope_yarn.glsl` dependencies for decode and pool prompt
+  targets; plain and workspace SPVs rebuilt.
+- **Metadata and options.** `Graph#rope_scaling_params` reads optional `rope.scaling.type`,
+  `rope.scaling.factor`/`rope.scale_linear`, `rope.scaling.original_context_length`,
+  `rope.scaling.attn_factor`, `rope.scaling.yarn_attn_factor`, `rope.scaling.yarn_ext_factor`,
+  `rope.scaling.yarn_beta_fast`, `rope.scaling.yarn_beta_slow`, and
+  `rope.scaling.yarn_log_multiplier`, matching llama.cpp defaults (`linear`, freq_scale 1,
+  orig_ctx context_length, ext_factor 1 for yarn else 0, beta_fast 32, beta_slow 1). It computes
+  llama.cpp's final attention magnitude and packed correction dims (`low | high << 8`) in Ruby.
+  `rope_options` is threaded through `Graph`, `Qwen4`, `Qwen35`, prompt/verifier/MTP graphs,
+  `Generation`, `PromptCache`, `Qwen4Verifier.open`, `MtpDrafter`, and `Server`.
+- **CLI/server options.** `bin/citron` adds llama.cpp-compatible options applicable to both
+  stdin and `--listen`: `--rope-scaling {none,linear,yarn}`, `--rope-scale N`,
+  `--rope-freq-base N`, `--rope-freq-scale N`, `--yarn-orig-ctx N`, `--yarn-ext-factor N`,
+  `--yarn-attn-factor N`, `--yarn-beta-slow N`, `--yarn-beta-fast N`. `ModelSupport` validates
+  option types/positivity; invalid values abort CLI startup or return server errors.
+- **Validation.** Synthetic decode rope_norm parity against a Ruby float32 simulation of the
+  llama.cpp YaRN formula: plain maxdiff 7.79e-6 / relL2 4.28e-6, linear maxdiff 1.95e-6 /
+  relL2 1.09e-6, yarn text maxdiff 8.87e-6 / relL2 4.71e-6, yarn mrope maxdiff 2.10e-6 /
+  relL2 1.09e-6 (differences are GPU trig/rounding approximations). Default no-scaling parity on
+  the stock Qwen3.8 file: `parity_norm_scalar.rb` kernel bytes_equal true, decode/verify4
+  bytes_equal true. Actual Qwen3.8 medium170 limit12 with `--rope-scaling yarn --rope-scale 4
+  --yarn-orig-ctx 262144 --yarn-ext-factor 1 --yarn-attn-factor 1 --yarn-beta-slow 1
+  --yarn-beta-fast 32` produced `"**Matrix multiplication** is a binary operation that takes two
+  matrices"`, identical to Vulkan llama-cli with the same options (presence_penalty 0).
+- **Tests.** Added Qwen35 tests asserting YaRN params in an op5 dispatch, plain defaults, and
+  GGUF metadata scaling keys. Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23,
+  PromptCache 10 / 87, Qwen35 49 / 586, sampling 5 / 48, server 17 / 149, speculative 5 / 32,
+  workspace 3 / 7.
+- **Limitations.** The stock Qwen3.8 GGUF has no rope scaling metadata, so YaRN requires CLI/server
+  overrides unless the file is re-authored with `rope.scaling.*` keys. DFlash2's separate draft
+  graph still uses its fixed dflash2 RoPE parameters; Qwen3.8 MTP draft graphs inherit the
+  target's rope options. Existing MTP proposal/presence divergence and server fusion transition
+  blockers remain unchanged.

@@ -10,11 +10,12 @@ module Citron
     attr_writer :storage_bytes
     protected attr_reader :weights
 
-    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0)
+    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0, rope_options: nil)
       @model = model
       @owner, @region_start = owner, start
       @words = start
       @batch = batch
+      @rope_options = rope_options || {}
       @strides = {}
       @temporary = {}
       @next_temporary = TEMP_BASE
@@ -281,6 +282,62 @@ module Citron
 
     def bits(x) = [x].pack('e').unpack1('L<')
 
+    def rope_options = @rope_options
+    def rope_scaling_meta(key)
+      prefix = @model.metadata.fetch('general.architecture')
+      @model.metadata["#{prefix}.#{key}"]
+    end
+    def rope_freq_base
+      rope_options[:rope_freq_base] || meta('rope.freq_base')
+    end
+    # YaRN/linear RoPE scaling parameters in the shader's 16-word layout:
+    # freq_scale, ext_factor, final attention magnitude, packed correction
+    # dims (low | high << 8), then two unused words.
+    def rope_scaling_params
+      opts = rope_options
+      type = (opts[:rope_scaling_type] || rope_scaling_meta('rope.scaling.type') || 'linear').to_s.downcase
+      raise ArgumentError, "unsupported rope scaling type #{type}" unless %w[none linear yarn].include?(type)
+      factor = opts[:rope_scale] || rope_scaling_meta('rope.scaling.factor') || rope_scaling_meta('rope.scale_linear')
+      factor = factor&.to_f
+      raise ArgumentError, 'rope scale must be positive' if factor && factor < 0.0
+      freq_scale = opts[:rope_freq_scale] || (type == 'none' ? 1.0 : (factor && factor != 0.0 ? 1.0 / factor : 1.0))
+      freq_scale = freq_scale.to_f
+      raise ArgumentError, 'rope frequency scale must be positive' if freq_scale <= 0.0
+      orig_ctx = opts[:yarn_orig_ctx] || rope_scaling_meta('rope.scaling.original_context_length')
+      orig_ctx = orig_ctx&.to_i
+      orig_ctx = orig_ctx && orig_ctx > 0 ? orig_ctx : meta('context_length').to_i
+      raise ArgumentError, 'yarn original context must be positive' if orig_ctx <= 0
+      ext = opts[:yarn_ext_factor] || rope_scaling_meta('rope.scaling.yarn_ext_factor')
+      ext = ext&.to_f
+      ext = ext.nil? || ext < 0.0 ? (type == 'yarn' ? 1.0 : 0.0) : ext
+      yarn_attn = opts[:yarn_attn_factor] || rope_scaling_meta('rope.scaling.yarn_attn_factor')
+      yarn_attn = yarn_attn&.to_f
+      yarn_attn = yarn_attn && yarn_attn >= 0.0 ? yarn_attn : 1.0
+      rope_attn = rope_scaling_meta('rope.scaling.attn_factor') || 1.0
+      beta_fast = opts[:yarn_beta_fast] || rope_scaling_meta('rope.scaling.yarn_beta_fast') || 32.0
+      beta_slow = opts[:yarn_beta_slow] || rope_scaling_meta('rope.scaling.yarn_beta_slow') || 1.0
+      beta_fast = beta_fast.to_f
+      beta_slow = beta_slow.to_f
+      raise ArgumentError, 'yarn beta fast must be positive' if beta_fast <= 0.0
+      raise ArgumentError, 'yarn beta slow must be positive' if beta_slow <= 0.0
+      log_mul = rope_scaling_meta('rope.scaling.yarn_log_multiplier') || 0.0
+      if ext != 0.0
+        factor = 1.0 / freq_scale
+        get_mscale = ->(scale, mscale) { scale <= 1.0 ? 1.0 : 0.1 * mscale * Math.log(scale) + 1.0 }
+        yarn = log_mul.to_f != 0.0 ? get_mscale.call(factor, 1.0) / get_mscale.call(factor, log_mul.to_f) : get_mscale.call(factor, 1.0)
+        attn = yarn * rope_attn.to_f
+      else
+        attn = yarn_attn.to_f * rope_attn.to_f
+      end
+      n_dims = meta('rope.dimension_count').to_i
+      freq_base = rope_freq_base.to_f
+      corr_dim = ->(n_rot) { n_dims * Math.log(orig_ctx.to_f / (n_rot * 2.0 * Math::PI)) / (2.0 * Math.log(freq_base)) }
+      low = [0, corr_dim.call(beta_fast).floor].max
+      high = [n_dims - 1, corr_dim.call(beta_slow).ceil].min
+      corr_packed = low | (high << 8)
+      [bits(freq_scale), bits(ext), bits(attn), corr_packed, 0, 0]
+    end
+
     def reserve(words)
       offset = @words
       @words += words
@@ -393,7 +450,7 @@ module Citron
       qrot, krot = [[qg, 2*dim, heads, 'q'], [k, dim, kvheads, 'k']].map do |vec, stride, n, name|
         y = alloc(dim * n)
         record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, stride, dim,
-               meta('rope.dimension_count'), rope_position, @eps, bits(meta('rope.freq_base')))
+               meta('rope.dimension_count'), rope_position, @eps, bits(rope_freq_base), *rope_scaling_params)
         y
       end
       blocks = kvheads * dim / 32

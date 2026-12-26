@@ -107,16 +107,16 @@ module Citron
   class MtpDrafter
     attr_reader :position
 
-    def initialize(model, capacity, batch, prompt_tokens, gpu_index: nil, lifetime: nil, width: 4, images: nil, parent: nil, candidates: 10, dynamic_tails: false, cached_tails: false)
+    def initialize(model, capacity, batch, prompt_tokens, gpu_index: nil, lifetime: nil, width: 4, images: nil, parent: nil, candidates: 10, dynamic_tails: false, cached_tails: false, rope_options: nil)
       @model, @capacity, @batch, @width, @images, @lifetime = model, capacity, batch, width, images, lifetime
       @emb = model.metadata.fetch('qwen35.embedding_length')
       @prefill_graph = MtpPrefillGraph.new(model, [64], capacity, batch: batch, prompt_tokens: prompt_tokens,
                                           prompt_cache_layer: 64, logits: false, checkpoints: false, dynamic_tails: dynamic_tails,
-                                          cached_tails: cached_tails)
+                                          cached_tails: cached_tails, rope_options: rope_options)
       @prefill_graph.run(resident: true, gpu_index: gpu_index, readback: false, lifetime: lifetime, parent: parent) do |ctx, arena, _|
         @prefill_ctx, @prefill_arena = ctx, arena
       end
-      @decode_graph = MtpDecodeGraph.new(model, [64], capacity, batch: 1, logits: true, candidates: candidates, checkpoints: false)
+      @decode_graph = MtpDecodeGraph.new(model, [64], capacity, batch: 1, logits: true, candidates: candidates, checkpoints: false, rope_options: rope_options)
       @decode_graph.run(resident: true, gpu_index: gpu_index, readback: true, lifetime: lifetime, parent: @prefill_ctx) do |ctx, arena, _|
         @decode_ctx, @decode_arena = ctx, arena
       end

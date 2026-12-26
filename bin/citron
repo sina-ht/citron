@@ -16,6 +16,7 @@ mtp = false
 mtp_width = nil
 generation_options = {}
 request_defaults = {}
+rope_options = {}
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen [ENDPOINT] --model PATH [options]"
   opts.on('--listen [ENDPOINT]', 'Serve HTTP on PORT or HOST:PORT (default 127.0.0.1:8080)') do |endpoint|
@@ -76,6 +77,46 @@ parser = OptionParser.new do |opts|
   end
 
   opts.separator ''
+  opts.separator 'RoPE scaling options (CLI and server)'
+  opts.on('--rope-scaling TYPE', 'RoPE scaling method: none, linear, or yarn (default from model metadata)') do |v|
+    type = v.downcase
+    raise OptionParser::InvalidArgument, 'expected none, linear, or yarn' unless %w[none linear yarn].include?(type)
+    rope_options[:rope_scaling_type] = type
+  end
+  opts.on('--rope-scale N', Float, 'RoPE context scaling factor N (sets frequency scale 1/N)') do |v|
+    raise OptionParser::InvalidArgument, 'rope scale must be positive' unless v.positive?
+    rope_options[:rope_scale] = v
+  end
+  opts.on('--rope-freq-base N', Float, 'RoPE base frequency (default from model)') do |v|
+    raise OptionParser::InvalidArgument, 'rope base frequency must be positive' unless v.positive?
+    rope_options[:rope_freq_base] = v
+  end
+  opts.on('--rope-freq-scale N', Float, 'RoPE frequency scaling factor (default from model)') do |v|
+    raise OptionParser::InvalidArgument, 'rope frequency scale must be positive' unless v.positive?
+    rope_options[:rope_freq_scale] = v
+  end
+  opts.on('--yarn-orig-ctx N', Integer, 'YaRN original context size (default model context)') do |v|
+    raise OptionParser::InvalidArgument, 'yarn original context must be positive' unless v.positive?
+    rope_options[:yarn_orig_ctx] = v
+  end
+  opts.on('--yarn-ext-factor N', Float, 'YaRN extrapolation mix factor (default 1.0 for yarn, 0 otherwise)') do |v|
+    raise OptionParser::InvalidArgument, 'yarn extrapolation factor must be nonnegative' if v.negative?
+    rope_options[:yarn_ext_factor] = v
+  end
+  opts.on('--yarn-attn-factor N', Float, 'YaRN attention magnitude factor (default 1.0)') do |v|
+    raise OptionParser::InvalidArgument, 'yarn attention factor must be nonnegative' if v.negative?
+    rope_options[:yarn_attn_factor] = v
+  end
+  opts.on('--yarn-beta-slow N', Float, 'YaRN high correction dim beta slow (default 1.0)') do |v|
+    raise OptionParser::InvalidArgument, 'yarn beta slow must be positive' unless v.positive?
+    rope_options[:yarn_beta_slow] = v
+  end
+  opts.on('--yarn-beta-fast N', Float, 'YaRN low correction dim beta fast (default 32.0)') do |v|
+    raise OptionParser::InvalidArgument, 'yarn beta fast must be positive' unless v.positive?
+    rope_options[:yarn_beta_fast] = v
+  end
+
+  opts.separator ''
   opts.separator 'Stdin generation options'
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
   opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
@@ -98,14 +139,14 @@ begin
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, mtp: mtp, mtp_width: mtp_width, **request_defaults, **server_options) do |server|
+    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, mtp: mtp, mtp_width: mtp_width, rope_options: rope_options, **request_defaults, **server_options) do |server|
       %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
     end
   else
     abort 'Server options require --listen' unless server_options.empty?
     require_relative '../lib/citron'
     Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
-                           draft: draft, looped: looped, langfix: langfix, mtp: mtp, mtp_width: mtp_width, **request_defaults, **generation_options)
+                           draft: draft, looped: looped, langfix: langfix, mtp: mtp, mtp_width: mtp_width, rope_options: rope_options, **request_defaults, **generation_options)
   end
 rescue Interrupt
   exit 130

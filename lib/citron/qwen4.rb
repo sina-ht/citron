@@ -50,7 +50,7 @@ module Citron
       verifier ? 512 : 768
     end
 
-    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), rope_options: nil, **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
@@ -74,7 +74,7 @@ module Citron
       @keep_checkpoints = checkpoints
       @select_scratch = []
       @row_units = []
-      super(*args, batch: batch, **kwargs)
+      super(*args, batch: batch, rope_options: rope_options, **kwargs)
       # Row units also define decode arithmetic shared with verification,
       # so they apply even when the FFN stays split for diagnostics.
       @dispatches = @split_ffn ? apply_row_units(@dispatches, 1) : short_operations(scalar: true)
@@ -367,7 +367,7 @@ module Citron
         return
       end
       if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
-        params = args[1,8]+[count,args[10]]
+        params = args[1,8]+[count,args[10],args[11],args[12],args[14],args[15]]
         @prompt_dispatches << [prompt_kernel('qwen4_pool_prompt'),params.pack('L*').ljust(64,"\0"),count/4,1]
         return
       end
@@ -930,12 +930,14 @@ module Citron
       k = matrix('indexer.k_proj', x)
       query = alloc(width*heads)
       record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
-             meta('rope.dimension_count'), rope_position, @eps, bits(meta('rope.freq_base')))
+             meta('rope.dimension_count'), rope_position, @eps, bits(rope_freq_base), *rope_scaling_params)
       pooled = reserve(blocks*width/2)
       @kv_layout << [pooled,width/2,pool]
       ring = state(pool*width)
+      rope = rope_scaling_params
       record(0, 1, 29, k, ring, pooled, @position, weight('indexer.k_norm.weight').first,
-             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')), 0, view(rope_position,3))
+             @eps, meta('rope.dimension_count'), bits(rope_freq_base), 0, view(rope_position,3),
+             rope[0], rope[1], 0, rope[2], rope[3])
       key_op = @dispatches.last
       # Verification rows build their rings in parallel (op 45).
       row_unit(key_op, key_op) do |stride, rows|
