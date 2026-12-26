@@ -1658,3 +1658,26 @@ no `rope.scaling.*` metadata, so its default remains plain RoPE; YaRN can be ena
   graph still uses its fixed dflash2 RoPE parameters; Qwen3.8 MTP draft graphs inherit the
   target's rope options. Existing MTP proposal/presence divergence and server fusion transition
   blockers remain unchanged.
+
+### 11.15 Server `--progress-report` prefill and decoding progress (Strix Halo)
+
+This pass extends `--progress-report` server stderr reporting from prefill to decoding. It emits
+llama-server-style periodic `n_gen`/`tg`/`tg_3s` lines during generation and a final decoding
+progress line at completion, gated by the option and independent of SSE `return_progress`.
+
+- **Timings callback.** `Timings` now has `on_decode_progress` and `decode_progress_fields`.
+  `record_token` reports decoding progress every 3 seconds (no `n_gen >= 100` threshold, so
+  shorter requests still report), using `predicted_n`, decode steps, total decode rate, and the
+  window rate since the previous report. `start_prompt` resets decode progress state;
+  `finish_prompt` sets `decode_start`.
+- **Server wiring.** `Server` sets `timings.on_decode_progress = report_decode_progress` when
+  `@progress_report` is enabled, and emits a final decoding progress line after
+  `run_completion` when tokens were generated. Format matches llama-server:
+  `n_gen = %6d, tg = %6.2f t/s, tg_3s = %6.2f t/s`. Prefill progress remains
+  `prompt processing, n_tokens = ..., progress = ..., t = ... s / ... tokens per second`.
+  Works for streaming and non-streaming requests; streaming `return_progress` SSE events remain
+  unchanged.
+- **Tests.** Added server tests for opt-in prefill+decode progress and periodic decode callback
+  timing. Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  10 / 87, Qwen35 49 / 586, sampling 5 / 48, server 19 / 159, speculative 5 / 32, workspace
+  3 / 7.

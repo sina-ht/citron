@@ -11,12 +11,26 @@ module Citron
       attr_reader :predicted_n
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
+      # Called periodically during decoding with llama-server tg fields.
+      attr_accessor :on_decode_progress
+
+      def initialize
+        @predicted_n = 0
+        @decode_start = nil
+        @last_token = nil
+        @last_decode_report = nil
+        @last_decode_report_n = 0
+      end
 
       def start_prompt(fresh, cached)
         @prompt_n, @cache_n = fresh, cached
         @predicted_n = 0
         @start = clock
         @processed = cached
+        @decode_start = nil
+        @last_token = nil
+        @last_decode_report = nil
+        @last_decode_report_n = 0
         report_progress
       end
 
@@ -39,6 +53,29 @@ module Citron
       def record_token
         @predicted_n += 1
         @last_token = clock
+        report_decode_progress
+      end
+
+      def decode_progress_fields
+        return nil unless @decode_start && @last_token
+        steps = [@predicted_n - 1, 0].max
+        decode_ms = @last_token - @decode_start
+        window_ms = @last_decode_report ? @last_token - @last_decode_report : decode_ms
+        window_steps = @last_decode_report ? @predicted_n - @last_decode_report_n : @predicted_n
+        {predicted_n: @predicted_n, steps: steps, decode_ms: decode_ms,
+         tokens_per_second: decode_ms.positive? ? 1000.0 * steps / decode_ms : 0.0,
+         window_steps: window_steps, window_ms: window_ms,
+         window_tokens_per_second: window_ms.positive? ? 1000.0 * window_steps / window_ms : 0.0}
+      end
+
+      private def report_decode_progress
+        return unless @on_decode_progress && @decode_start && @last_token
+        interval_ms = @last_decode_report ? @last_token - @last_decode_report : @last_token - @decode_start
+        return if interval_ms < 3000.0
+        fields = decode_progress_fields
+        @last_decode_report = @last_token
+        @last_decode_report_n = @predicted_n
+        @on_decode_progress.call(fields)
       end
 
       def to_h
@@ -308,10 +345,15 @@ module Citron
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       timings = Timings.new
       timings.on_progress = method(:report_progress) if @progress_report
+      timings.on_decode_progress = method(:report_decode_progress) if @progress_report
       generate = proc do |&emit|
         @slot.synchronize do
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
           stats = timings.to_h
+          if @progress_report && timings.predicted_n > 0
+            fields = timings.decode_progress_fields
+            report_decode_progress(fields) if fields
+          end
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
@@ -336,6 +378,12 @@ module Citron
       tokens_per_second = fields[:time_ms].positive? ? 1000.0 * fresh / fields[:time_ms] : 0.0
       warn format("prompt processing, n_tokens = %6d, progress = %.2f, t = %6.2f s / %.2f tokens per second",
                   fresh, progress, seconds, tokens_per_second)
+    end
+
+    # llama-server-style decoding progress line.
+    def report_decode_progress(fields)
+      warn format("n_gen = %6d, tg = %6.2f t/s, tg_3s = %6.2f t/s",
+                  fields[:predicted_n], fields[:tokens_per_second], fields[:window_tokens_per_second])
     end
 
     def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil)

@@ -148,6 +148,34 @@ class ServerTest < Minitest::Test
     assert_match(/prompt processing, n_tokens =\s+2, progress = 1\.00/, log)
   end
 
+  def test_progress_report_includes_decode_progress
+    @server.instance_variable_set(:@progress_report, true)
+    _, log = capture_io do
+      request({prompt:'Hi'}, '/v1/completions', pieces:%w[a b])
+    end
+    assert_match(/prompt processing, n_tokens =\s+2, progress = 1\.00/, log)
+    assert_match(/n_gen =\s+2, tg = .* t\/s, tg_3s = .* t\/s/, log)
+  end
+
+  def test_decode_progress_callback_is_periodic
+    timings = Citron::Server::Timings.new
+    times = [0.0, 0.0, 3000.0, 3500.0, 6500.0]
+    timings.define_singleton_method(:clock) { times.shift || 6500.0 }
+    events = []
+    timings.on_decode_progress = ->(fields) { events << fields }
+    timings.start_prompt(1, 0)
+    timings.finish_prompt
+    timings.record_token
+    timings.record_token
+    timings.record_token
+    assert_equal 2, events.size
+    assert_equal 1, events.first[:predicted_n]
+    assert_equal 0.0, events.first[:tokens_per_second]
+    assert_equal 3, events.last[:predicted_n]
+    assert_in_delta 1000.0 * 2 / 6500.0, events.last[:tokens_per_second], 1e-6
+    assert_in_delta 1000.0 * 2 / 3500.0, events.last[:window_tokens_per_second], 1e-6
+  end
+
   def test_prompt_and_function_call
     schema = {type:'function',function:{name:'stock',parameters:{properties:{sku:{type:'string'},n:{type:'integer'}}}}}
     tool = JSON.parse(JSON.generate(schema))
