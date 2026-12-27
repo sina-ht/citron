@@ -1681,3 +1681,51 @@ progress line at completion, gated by the option and independent of SSE `return_
   timing. Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
   10 / 87, Qwen35 49 / 586, sampling 5 / 48, server 19 / 159, speculative 5 / 32, workspace
   3 / 7.
+
+### 11.16 HIP llama.cpp comparison and ROCm/HIP feasibility (Strix Halo)
+
+This pass compares Citron against the HIP llama.cpp build on Strix Halo and
+investigates whether adopting a HIP backend inside Citron is feasible. HIP
+llama.cpp is beneficial for long prompt prefill and long MTP generation, while
+Citron remains faster on ordinary decode and medium prompts. HIP runtime works
+on Strix Halo, but integrating HIP into Citron is not feasible without a full
+backend/kernel rewrite, so no HIP backend was implemented.
+
+- **HIP runtime availability.** `rocminfo` reports `gfx1151` Radeon 8060S Graphics with 40
+  compute units; HIPCC 7.16 compiles `diagnostics/bench_cu_split.hip` via `rake hip`; the
+  HIP llama.cpp `build/bin` binaries link `libggml-hip.so` and run on ROCm0. HIP is therefore
+  available as an external engine on this card.
+- **Fresh HIP llama.cpp server benchmark (build/bin, same prompts/options).** Ordinary HIP:
+  medium170 prompt eval 740.52 ms / 229.57 t/s, decode 8520.89 ms / 64 tokens / 7.39 t/s;
+  long620 prompt eval 1642.71 ms / 377.42 t/s, decode 8537.72 ms / 64 tokens / 7.38 t/s.
+  HIP MTP width5 (`--spec-draft-n-max 4`): medium170 prompt eval 768.64 ms / 221.17 t/s,
+  generation 3613.57 ms / 64 tokens / 17.43 t/s, 45/71 accepted mean len 3.50; long620 prompt
+  eval 1632.44 ms / 379.80 t/s, generation 3603.28 ms / 64 tokens / 17.48 t/s, 45/69 accepted
+  mean len 3.50. Existing HIP width4 logs: medium prompt eval 220.12 t/s / generation 16.96 t/s,
+  long prompt eval 345.89 t/s / generation 15.41 t/s.
+- **Citron comparison.** Current Citron ordinary: medium prompt eval 241.7–242.2 t/s / decode
+  7.417–7.456 t/s; long prompt eval 359.5–360.5 t/s / decode 7.421–7.424 t/s. Current Citron
+  MTP width5: medium prompt eval 224.5–225.4 t/s / generation 18.01–18.13 t/s; long prompt eval
+  351.1–353.8 t/s / generation 16.00/15.46 t/s. HIP beats Citron on long prompt prefill
+  (ordinary 377.42 vs 359.5–360.5; MTP 379.80 vs 351.1–353.8, ~4.7–8%) and long MTP generation
+  (17.48 vs 16.00/15.46, ~9–15%). Citron beats HIP on ordinary decode (7.42 vs 7.38), ordinary
+  medium prompt eval (241.7–242.2 vs 229.57), medium MTP prompt eval (224.5–225.4 vs 221.17),
+  and medium MTP generation (18.01–18.13 vs 17.43). HIP MTP width5 beats HIP width4 on both
+  prompts (17.43/17.48 vs 16.96/15.41).
+- **Feasibility assessment.** HIP runtime and HIPCC work, but Citron's compute engine is
+  Vulkan-specific: `src/compute.c` and `ext/citron/compute.c` manage Vulkan pipelines, descriptor
+  sets, push constants, command buffers, shared buffers, workspace, host mapping, KV transfers,
+  timestamps, and chain scheduling; all 55 `.comp` kernels are GLSL/SPIR-V compiled with glslc
+  and rely on RADV fragment layout, subgroup/wave semantics, and cooperative-matrix paths.
+  Adopting HIP would require a new native HIP runtime and porting the full kernel set to HIP
+  C++ kernels, plus reworking graph scheduling/prompt cache/verifier/MTP/DFlash2/workspace
+  paths. Mixing HIP for selected matrix kernels with Vulkan buffers would require host staging
+  or external-memory synchronization and is not an incremental performance path. HIP llama.cpp
+  itself is feasible as an external engine; integrating HIP into Citron is not feasible without
+  a full backend rewrite. Since HIP only wins on long prompt/MTP long generation and Citron
+  already wins ordinary decode/medium prompts, a wholesale HIP switch would regress other paths
+  and lose Citron's custom Vulkan optimizations. No HIP backend implementation was made.
+- **Practical recommendation.** For long prompts/MTP long generation, use HIP llama.cpp
+  (`build/bin`) directly as the external engine if its long-prompt advantage matters; for
+  ordinary decode and medium prompts, Citron remains faster. A future full HIP backend port is
+  a separate major project, not an incremental optimization.
