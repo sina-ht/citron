@@ -1729,3 +1729,42 @@ backend/kernel rewrite, so no HIP backend was implemented.
   (`build/bin`) directly as the external engine if its long-prompt advantage matters; for
   ordinary decode and medium prompts, Citron remains faster. A future full HIP backend port is
   a separate major project, not an incremental optimization.
+
+### 11.18 Qwen3.8 MTP/decode follow-up (Strix Halo)
+
+This pass checks whether Qwen3.8 ordinary decode or MTP generation has a remaining feasible
+kernel or adaptive-window improvement without HIP. Ordinary decode is bandwidth-bound and
+already beats Vulkan; MTP adaptive width5 remains faster than fixed width5, and an exact
+width5 verification kernel was slower than partial8. No Qwen3.8 code change was adopted.
+
+- **Ordinary decode profile.** Weight-labeled 32-step decode profile: `ffn_gate+ffn_up`
+  55.02 ms, `ffn_down` 26.83 ms, `ssm_beta` 18.80 ms, `attn_gate` 18.78 ms, `ssm_alpha`
+  18.78 ms, `attn_qkv` 12.40 ms, `output` 11.10 ms, `attn_v` 10.49 ms, `attn_k` 10.42 ms,
+  `attn_q` 9.87 ms, `ssm_out` 7.09 ms, `attn_output` 2.36 ms, `qwen35_norm_pack_scalar`
+  1.13 ms, `qwen4_delta_scalar` 0.94 ms, `attention_tile` 0.31 ms, `decode_op_1` 0.17 ms,
+  `decode_op_5` 0.16 ms, `prepare` 0.13 ms, `qwen35_ssm_gate_q8` 0.11 ms, `decode_op_6`
+  0.09 ms, `decode_op_13` 0.09 ms. These are bandwidth-bound dense projections; ordinary
+  decode remains ~7.30 t/s vs Vulkan ~7.33 t/s. Earlier rejected options (generalized int8
+  MMQ, RADV FP32 cooperative matrix crash, quantization parity changes, activation
+  quantization, BF16_RAW, scalar output tile4/half-plane head, tile40/tile80/fused32/fused40,
+  width8, row64 partial kernels, width64 scalar tile_matvec, wave32/wave64 mixed) remain
+  rejected; no feasible decode kernel improvement identified.
+- **MTP adaptive vs fixed width5.** Current adaptive MTP width5 beats fixed adaptive-off:
+  fixed medium 16.78 t/s, 18 rounds 48/72 accepted 3.500 emitted/round; fixed long 14.49 t/s,
+  20 rounds 46/80 accepted 3.150 emitted/round. Adaptive current logs: medium 17.81–18.13 t/s,
+  17 rounds 48/67 accepted 3.706 emitted/round; long 15.80–16.01 t/s, 19 rounds 47/75 accepted
+  3.316 emitted/round. Adaptive MTP is therefore kept; fixed width5 outputs were identical but
+  slower.
+- **Exact width5 verification kernel rejected.** Added temporary `qwen4_verify5` (TOKEN_TILE=5,
+  no partial break) and scheduled it for width5 verification/prompt tails. It preserved
+  arithmetic but was slower than `qwen4_verify_partial` (partial8 with `p.used=5`): verify
+  width5 wall 188.9 ms vs 139.8 ms, kernel 225.7 ms vs 204.9 ms. Reverted selection and
+  `VERIFY_EXACT` list; width5 keeps partial8.
+- **Comparison status without HIP.** Qwen3.8 ordinary prompt eval/decode and matched-width
+  Vulkan MTP generation remain ahead of Vulkan (ordinary medium prompt eval ~241–242 vs
+  ~232–233 t/s, long ~359–360 vs ~355–356 t/s; decode ~7.30 vs ~7.33; MTP width5 medium
+  ~17.8–18.1 vs Vulkan ~16.17, long ~15.8–16.0 vs ~15.64). HIP remains excluded; its
+  advantage on long prompt/MTP generation is noted in §11.16 for later reconsideration.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  11 / 94, Qwen35 50 / 591, sampling 5 / 48, server 19 / 159, speculative 5 / 32, workspace
+  3 / 7.

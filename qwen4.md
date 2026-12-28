@@ -115,3 +115,54 @@ tested and rejected because they regressed throughput.
   ~88 t/s) due acceptance/round differences, though prompt eval and total time improve; long
   prompt eval/generation improve. No further feasible kernel optimization identified beyond
   the batch heuristic and ordinary head-lane correctness fix.
+
+## Qwen4 DFlash2 adaptive-window default tuning (Strix Halo)
+
+This pass changes the default DFlash2 adaptive-window behavior for Qwen4 prompts in the
+64–256-token range. Adaptive verification shortened proposals on medium prompts at batch512,
+increasing rounds and lowering generation throughput; fixed-width DFlash2 preserves outputs
+and improves medium generation. Short prompts (<64 tokens), long prompts (>256 tokens), and
+Qwen35 MTP keep adaptive verification.
+
+- **Observed problem.** At batch512 medium, adaptive DFlash2 shortened proposals in 6 rounds
+  (`adaptive window: 6 shorter, 0 longer`), producing 20 rounds, 50/106 accepted, 3.150
+  emitted tokens/round, and generation 76.87/75.88 t/s. Fixed width8 produced 17 rounds,
+  48/108 accepted, 3.706 emitted tokens/round, and generation 83.06/85.80 t/s with identical
+  token IDs. At batch256 medium, fixed width8 produced 17 rounds 48/108 accepted and 83.83
+  t/s vs adaptive 20 rounds 50/106 accepted and 78.43 t/s, also with identical outputs.
+  Long prompts preferred adaptive: paired batch512 test gave adaptive 88.05 t/s (17 rounds
+  47/99 accepted) vs fixed 87.60 t/s (16 rounds 52/105 accepted); outputs were identical.
+  Short prompts also produced identical outputs under fixed vs adaptive; batch512 short fixed
+  was faster (86.74 vs 84.46 t/s) while batch32 short fixed was slightly slower (83.12 vs
+  84.09 t/s), so tokens <64 keep adaptive.
+- **Default selection.** `ModelSupport.dflash2_adaptive_default?(model, tokens)` returns true
+  for Qwen35 models (MTP unchanged) or when `tokens < 64 || tokens > 256`; it returns false
+  for Qwen4 draft prompts with `64 <= tokens <= 256`. `Generation.generate` uses this helper
+  for its default adaptive choice, and `PromptCache.generate` uses it for both fused and
+  non-fused speculative paths. Explicit `--[no-]dflash2-adaptive` still overrides the default.
+- **CLI benchmark after change (run-citron.sh model files).** Medium default batch512:
+  prompt eval 181 tokens in 0.322 s / 561.4 t/s, generation 85.80 t/s, 17 rounds 48/108
+  accepted 3.706 emitted/round; before adaptive default: generation 75.88 t/s, 20 rounds
+  50/106 accepted 3.150 emitted/round. Output remains `$$C_` and matches batch512/Vulkan.
+  Long default batch512: prompt eval 631 tokens in 0.819 s / 770.8 t/s, generation 87.59 t/s,
+  adaptive window 4 shorter/1 longer, 17 rounds 47/97 accepted 3.706 emitted/round; outputs
+  remain identical to batch512/Vulkan.
+- **Server benchmark after change.** Medium prompt_ms 340.9 ms / 530.98 t/s, predicted 64
+  tokens / 85.13 t/s; long prompt_ms 852.7 ms / 740.02 t/s, predicted 64 tokens / 97.86 t/s.
+  Outputs are identical to the prior server/Vulkan comparison; `--progress-report` lines
+  remain correct.
+- **Rejected tuning candidates.** Confidence 0.5 (adaptive or fixed) changed medium output at
+  the token after `93868` (`836` vs baseline `279`), failing parity despite faster generation
+  (adaptive 81.58, fixed 92.55 t/s). Confidence 0.2 preserved output but was slower (75.11
+  vs 76.93 t/s). DFlash2 width4 preserved outputs but was slower: fixed medium 79.38 vs width8
+  fixed 83.49 t/s, fixed long 82.39 vs 88.26 t/s; adaptive width4 medium 80.35 and long 87.76
+  t/s also lost to width8 fixed. Verifier batch256 for medium gave actual CLI prompt eval
+  557.2 t/s / generation 84.42 t/s vs batch512 561.4 / 85.80, so batch512 remains selected.
+  Qwen4 ordinary decode profile is bandwidth-bound projections (`ssm_beta_alpha` 3.59 ms,
+  `attn_qkv_gate` 3.58 ms, `output` 2.30 ms, `ffn_gate` 3.87 ms, `ffn_down` 2.09 ms,
+  `ssm_out` 1.33 ms, attn_v/k/q ~0.92 ms each), with no feasible kernel improvement beyond
+  earlier rejected options.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  11 / 94, Qwen35 50 / 591, sampling 5 / 48, server 19 / 159, speculative 5 / 32, workspace
+  3 / 7. Added a Qwen35 test for `ModelSupport.dflash2_adaptive_default?` covering Qwen4
+  short/medium/long thresholds and Qwen35.

@@ -566,6 +566,9 @@ module Citron
       maximum = context_length(model)
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
     end
+    def self.dflash2_adaptive_default?(model, tokens)
+      qwen35?(model) || tokens < 64 || tokens > 256
+    end
     def self.validate_rope_options(options)
       opts = options || {}
       if opts[:rope_scaling_type]

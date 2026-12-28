@@ -1315,4 +1315,14 @@ class Qwen35Test < Minitest::Test
     assert_equal [:grid, :head_ctx, 0, graph.instance_variable_get(:@dispatches).last[2].pack('L16'), 1, 1, 1], calls.find { |call| call.first == :grid && call[3].unpack1('L') == 42 }
     assert_equal 3, calls.count { |call| call.first == :grid || call.first == :grid_unjoined }
   end
+
+  def test_dflash2_adaptive_default_for_qwen4_and_qwen35
+    qwen4 = Struct.new(:metadata).new({'general.architecture'=>'qwen4exp'})
+    qwen35 = Struct.new(:metadata).new({'general.architecture'=>'qwen35'})
+    assert Citron::ModelSupport.dflash2_adaptive_default?(qwen4, 63)
+    refute Citron::ModelSupport.dflash2_adaptive_default?(qwen4, 64)
+    refute Citron::ModelSupport.dflash2_adaptive_default?(qwen4, 256)
+    assert Citron::ModelSupport.dflash2_adaptive_default?(qwen4, 257)
+    assert Citron::ModelSupport.dflash2_adaptive_default?(qwen35, 64)
+  end
 end

@@ -103,7 +103,7 @@ module Citron
         token = sampling.sample(logits,rng)
         timings&.finish_prompt
         if @drafter
-          adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : nil
+          adaptive = sampling.greedy_throughout? && ModelSupport.dflash2_adaptive_default?(@model, ids.size) ? DFlash2::AdaptiveWindow.new : nil
           width = @mtp ? @mtp_width : 8
           confidence = @mtp ? 0.0 : 0.35
           Speculative.decode(@target,@drafter,@vocab,token,limit,@capacity,width,sampling,rng,
@@ -128,7 +128,7 @@ module Citron
         token = sampling.sample(row,rng)
         timings&.finish_prompt
         if @drafter
-          adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : nil
+          adaptive = sampling.greedy_throughout? && ModelSupport.dflash2_adaptive_default?(@model, ids.size) ? DFlash2::AdaptiveWindow.new : nil
           width = @mtp ? @mtp_width : 8
           confidence = @mtp ? 0.0 : 0.35
           Speculative.decode(@target,@drafter,@vocab,token,limit,@capacity,width,sampling,rng,
