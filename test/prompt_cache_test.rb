@@ -94,6 +94,18 @@ class PromptCacheTest < Minitest::Test
     assert_equal 512, Citron::Qwen4.prefill_batch(65536,model:model,verifier:true)
   end
 
+  def test_stock_qwen4_short_prompt_batch_tuning
+    model = Struct.new(:metadata,:tensors).new({'general.file_type'=>7}, {})
+    assert_equal 32, Citron::Qwen4.prefill_batch(63,model:model)
+    assert_equal 512, Citron::Qwen4.prefill_batch(64,model:model,verifier:true)
+    assert_equal 256, Citron::Qwen4.prefill_batch(64,model:model)
+    assert_equal 512, Citron::Qwen4.prefill_batch(181,model:model,verifier:true)
+    assert_equal 256, Citron::Qwen4.prefill_batch(181,model:model)
+    requantized = Struct.new(:metadata,:tensors).new({'general.file_type'=>15}, {})
+    assert_equal 32, Citron::Qwen4.prefill_batch(181,model:requantized,verifier:true)
+    assert_equal 32, Citron::Qwen4.prefill_batch(181,model:requantized)
+  end
+
   def with_cache(sessions: 4, ram_mib: 8192)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
     open = ->(*, **, &ready) { ready.call(Target.new) }

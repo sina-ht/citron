@@ -161,7 +161,7 @@ module Citron
         end
         if last_prompt_lane
           Compute.check(Compute.begin_prompt(ctx))
-          Compute.link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * @emb) * 4, input_width * 4)
+          Compute.link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * input_width) * 4, input_width * 4)
           record_scalar_grids(ctx)
           Compute.output(ctx, @output * 4, @output_size * 4)
           Compute.check(Compute.finish(ctx))
@@ -177,7 +177,7 @@ module Citron
     # because the lane depends on the final prefill batch width.
     def record_last_prompt_head(ctx, previous, lane)
       Compute.check(Compute.rebegin_prompt(ctx))
-      Compute.link(ctx, previous.first, @input * 4, (previous.last + lane * @emb) * 4, input_width * 4)
+      Compute.link(ctx, previous.first, @input * 4, (previous.last + lane * input_width) * 4, input_width * 4)
       inputs = [[@position*4,4]] + extra_inputs.map { |addr,words| [addr*4,words*4] }
       Compute.inputs(ctx, inputs)
       record_scalar_grids(ctx)

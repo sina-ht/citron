@@ -30,7 +30,17 @@ module Citron
     attr_reader :ple_input, :rope_input
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
-      return 32 if tokens < 4096
+      # The stock Q8_0 file fits Strix Halo's 74 GiB device-local heap and its
+      # wider prompt batches beat batch 32 on medium/long prompts. Verifier
+      # prefill uses batch 512 to match server/Vulkan DFlash2 parity; ordinary
+      # prefill uses batch 256, which is faster on long prompts and has the same
+      # greedy outputs as batch 512 for the tested medium/long prompts.
+      if tokens < 4096
+        if model && model.metadata['general.file_type'] == 7 && tokens >= 64
+          return verifier ? 512 : 256
+        end
+        return 32
+      end
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
       if tokens >= 32_768 && model &&

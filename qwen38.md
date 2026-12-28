@@ -1729,3 +1729,109 @@ backend/kernel rewrite, so no HIP backend was implemented.
   (`build/bin`) directly as the external engine if its long-prompt advantage matters; for
   ordinary decode and medium prompts, Citron remains faster. A future full HIP backend port is
   a separate major project, not an incremental optimization.
+
+### 11.17 Qwen4 Strix Halo prefill-batch heuristic and ordinary head-lane fix (Strix Halo)
+
+This pass adds a Strix Halo-specific Qwen4 prefill-batch heuristic for the stock Q8_0 file
+and fixes the Qwen4 ordinary fused-head lane stride, which previously made ordinary Qwen4
+generation emit only EOG. The heuristic aligns CLI speculative prefill with the server and
+Vulkan llama.cpp outputs while substantially improving prompt-eval throughput; ordinary
+prefill also improves. Workspace-threshold and verify-width8 kernel tuning candidates were
+tested and rejected because they regressed throughput.
+
+- **Qwen4 ordinary head-lane bug and fix.** `Graph#run` (`last_prompt_lane`) and
+  `Graph#record_last_prompt_head` advanced the linked head input by `lane * @emb`. Qwen4
+  trunk rows are `input_width = streams * @emb = 8192` (four hyperconnection streams), while
+  Qwen35 rows are `input_width = @emb`. For Qwen4 ordinary generation the head therefore
+  linked the wrong lane (the first row's offset instead of lane `width-1`), producing token
+  `248044` (`<|endoftext|>`) and 0 emitted tokens. Both links now use `lane * input_width`;
+  Qwen35 is unchanged because its `input_width == @emb`. After the fix, ordinary Qwen4 medium
+  batch32 emits 64 tokens whose IDs match speculative batch32 exactly. Added no new unit test;
+  existing `test_last_prompt_head_links_final_lane_and_uploads_extra_inputs` still passes.
+- **Strix Halo Qwen4 batch heuristic.** `Qwen4.prefill_batch` now returns batch 512 for
+  verifier prefill (DFlash2/MTP) and batch 256 for ordinary prefill when the stock Qwen4 file
+  has `general.file_type == 7` and `tokens >= 64`; tokens below 64 and requantized files keep
+  batch 32. Tokens >= 4096 retain the existing verifier 512 / ordinary 768 behavior and the
+  IQ2_XXS/IQ4_XS special cases. This mirrors the Qwen35 stock-file heuristic but uses 512/256
+  for Qwen4 because batch 512 matches server/Vulkan DFlash2 parity and batch 256 is faster on
+  long ordinary prompts while producing the same greedy outputs as batch 512. It is Strix
+  Halo-specific because the stock 34 GiB Qwen4 file fits the 74 GiB device-local heap; RX 7900
+  XTX cannot hold the stock file anyway.
+- **Batch-width parity comparison.** Speculative greedy token IDs differed across widths:
+  medium batch32 differed from batch128/256/512/768 at token 5; long batch32 differed from
+  batch128/256 at token 47 and from batch512/768 at token 9. Batch128/256 were identical to
+  each other for medium/long; batch512/768 were identical to each other for medium/long.
+  Against llama.cpp references: Vulkan medium/long outputs are `Matrix multiplication combines
+  ...` and `**Matrix multiplication** combines ...`; HIP medium is the same medium output but
+  HIP long is `**Matrix multiplication** is an operation ...`. Citron speculative batch512/768
+  matched Vulkan llama.cpp on both prompts; batch128/256 matched HIP llama.cpp on both prompts;
+  batch32 matched HIP long but differed from both references on medium. The server already
+  uses batch512 for Qwen4 prompt-cache graphs (capacity 4096, verifier true) and matches Vulkan
+  outputs. Batch512 was therefore adopted for verifier prefill to preserve server/Vulkan parity.
+  Ordinary greedy outputs: long was identical across batch32/128/256/512/768; medium batch32
+  differed from batch128/256/512/768 at token 5, while batch128/256/512/768 were identical and
+  matched both llama.cpp references. Ordinary batch256 matches batch512 outputs for both
+  tested prompts and was adopted because it is faster on long prompts. Short prompts
+  (24/31 tokens) produced identical outputs at batch32 vs 512 speculative and batch32 vs
+  256/512 ordinary, so tokens < 64 stay batch32 to avoid larger graph startup overhead.
+- **CLI speculative benchmark (default heuristic, run-citron.sh model files).** Medium:
+  prefill 180 tokens at batch512 in 0.301 s / 598.1 t/s, prompt eval 181 tokens in 0.321 s /
+  564.6 t/s, 64 emitted at 76.87 emitted t/s, 20 rounds 50/106 accepted 3.150 emitted/round;
+  actual `bin/citron` run: prompt eval 0.323 s / 561.2 t/s, generation 75.88 t/s. Baseline
+  batch32: prompt eval 0.473 s / 382.7 t/s, generation 87.96 t/s, 17 rounds 47/90 accepted
+  3.706 emitted/round. Medium generation regressed ~11 t/s due lower acceptance, but prompt
+  eval saved ~0.15 s and total time improved slightly (~1.15 vs ~1.19 s). Long: prefill 630
+  tokens at batch512 in 0.792 s / 795.8 t/s, prompt eval 631 tokens in 0.811 s / 777.9 t/s,
+  64 emitted at 86.38 emitted t/s, 17 rounds 47/96 accepted 3.706 emitted/round; actual
+  `bin/citron` run: prompt eval 0.822 s / 767.2 t/s, generation 87.90 t/s. Baseline batch32:
+  prompt eval 1.539 s / 410.0 t/s, generation 86.01 t/s, 17 rounds 47/99 accepted. Long total
+  improved substantially (~1.54 vs ~2.27 s). Actual CLI medium/long outputs match batch512 and
+  Vulkan llama.cpp outputs.
+- **CLI ordinary benchmark (default heuristic).** Medium batch256: prompt eval 181 tokens in
+  0.306 s / 591.5 t/s, decode 49.68 emitted t/s; baseline batch32: prompt eval 0.451 s / 401.1
+  t/s, decode 49.10 t/s. Long batch256: prompt eval 631 tokens in 0.715 s / 882.5 t/s, decode
+  48.97 t/s; baseline batch32: prompt eval 1.507 s / 418.6 t/s, decode 49.67 t/s. Ready time
+  for single CLI runs rises with batch256 (~12.2/11.5 s vs batch32 10.7/10.4 s, ~1.1–1.5 s
+  startup overhead); server prompt-cache graphs are built once and amortized. Prompt-eval
+  throughput improves ~47–111%, decode is roughly neutral.
+- **Server benchmark after heuristic.** Server prompt-cache graphs already use batch512 and
+  are unchanged. Medium prompt_ms 346.8 ms / 521.9 t/s, predicted 64 tokens / 85.08 t/s; long
+  prompt_ms 848.7 ms / 743.5 t/s, predicted 64 tokens / 96.85 t/s. Outputs are identical to the
+  prior server/Vulkan comparison; `--progress-report` prefill and decode lines remain correct.
+- **Workspace-threshold experiments rejected.** Lowering `Qwen4PromptGraph` shared-scratch
+  threshold from 1024 to 512 (making batch512 verifier and batch768 completion graphs use the
+  workspace path) preserved outputs byte-identically but regressed throughput. Speculative
+  batch512 medium prompt eval fell 565.5 to 541.8 t/s (prefill 598.5 to 573.7 t/s), long 775.1
+  to 771.2 t/s (prefill 793.4 to 789.9 t/s). Ordinary batch768 medium prompt eval fell 589.9
+  to 574.2 t/s, long 800.5 to 797.2 t/s, and decode fell 49.1/49.3 to 48.1/48.4 t/s. Memory
+  savings at capacity4096/262144 were ~0.68 GiB at batch512 and ~0.92 GiB at batch768
+  (batch512 completion resident 34.608 -> 33.846 + 0.075 GiB workspace; batch768 completion
+  34.870 -> 33.846 + 0.101 GiB; capacity262144 batch512 completion 37.378 -> 36.616 + 0.075
+  GiB). Non-workspace graphs fit Strix Halo's 74 GiB heap, so the threshold remains 1024.
+- **Verify-width8 kernel experiments rejected.** Width8 verify profile wall 37.6 ms:
+  `tile_prompt` 16.3 ms, `qwen4_ffn_reuse_gate` 13.5 ms, `qwen4_ffn_verify_down` 6.7 ms,
+  `qwen4_mix_q8` 1.36 ms, `qwen4_ffn_verify_input` 0.635 ms, `qwen4_verify_delta` 0.477 ms,
+  `qwen4_norm_scalar` 0.316 ms, `qwen4_sparse_tiles` 0.280 ms, `qwen4_delta_input` 0.213 ms,
+  `prompt op 32` 0.206 ms, `qwen4_ffn_plan` 0.139 ms. Weight-labeled profile: reuse_gate
+  14.30 ms, verify_down 7.13 ms, tile_prompt ssm_beta_alpha 3.88 ms, attn_qkv_gate 3.87 ms,
+  output 2.40 ms, mix_q8 1.44 ms, ssm_out 1.44 ms, attn_v/k/q ~0.95 ms each, hc down
+  ~0.75 ms each, verify_input 0.67 ms, verify_delta 0.49 ms, attn_output 0.47 ms, norm_scalar
+  0.33 ms, indexer q/k ~0.31 ms each, sparse_tiles 0.28 ms, delta_input 0.23 ms. Local_size256
+  variants for reuse_gate and verify_down preserved arithmetic but were slightly slower:
+  reuse_gate 14.52 vs 14.30 ms (+0.22 ms), verify_down 7.15 vs 7.13 ms (+0.02 ms), with
+  accepted 4/7 next 332 unchanged. Scheduling `qwen4_expert_tile4` at batch32 was also
+  neutral/slightly slower: expert 281.3 ms vs baseline expert_prompt 284 ms, tile_prompt 88.6
+  ms vs 87 ms, prefill GPU total 434.1 ms vs 436 ms, wall 474.9 ms vs 464.4 ms. Both changes
+  were reverted.
+- **Tests.** Full `rake test` passes: looped 1 / 50, native 2 / 8, phase 3 / 23, PromptCache
+  11 / 94, Qwen35 49 / 586, sampling 5 / 48, server 19 / 159, speculative 5 / 32, workspace
+  3 / 7. Added a PromptCache test for stock Qwen4 short-prompt batch tuning (tokens<64 keep
+  32, tokens>=64 verifier512/ordinary256, requantized keep32).
+- **Remaining blockers.** HIP backend integration remains infeasible without a full
+  backend/kernel rewrite; MTP proposal divergence/presence-penalty discrepancy remains
+  unresolved; server fusion transition `limit.zero` to `limit>0` remains untested. Workspace
+  threshold and verify-width8 local-size/expert-tile tuning were rejected as throughput
+  regressions. Qwen4 speculative batch512 medium generation is lower than batch32 (~76 vs
+  ~88 t/s) due acceptance/round differences, though prompt eval and total time improve; long
+  prompt eval/generation improve. No further feasible kernel optimization identified beyond
+  the batch heuristic and ordinary head-lane correctness fix.
