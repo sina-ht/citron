@@ -166,3 +166,54 @@ Qwen35 MTP keep adaptive verification.
   11 / 94, Qwen35 50 / 591, sampling 5 / 48, server 19 / 159, speculative 5 / 32, workspace
   3 / 7. Added a Qwen35 test for `ModelSupport.dflash2_adaptive_default?` covering Qwen4
   short/medium/long thresholds and Qwen35.
+
+## Remaining Qwen4 candidates rejected (Strix Halo)
+
+After the adaptive-default improvement, further Qwen4 prefill/decode candidates were tested
+and rejected. No additional feasible performance improvement was identified beyond the batch
+heuristic, ordinary head-lane fix, and fixed-width medium DFlash2 default. Very-long-prompt
+parity divergence remains unresolved without quantization or backend changes.
+
+- **Fixed-width medium batch128/256 vs batch512.** Actual CLI medium fixed width8:
+  batch128 prompt eval 557.6 t/s / generation 84.60 t/s; batch256 557.2 / 84.42 t/s;
+  batch512 561.4 / 85.80 t/s. Batch512 remains best and preserves Vulkan parity.
+- **Confidence cutoff tuning in fixed mode.** Confidence 0.3 fixed preserved medium/long
+  outputs but was slower on medium (85.26 vs 86.68 t/s at confidence 0.35; long 87.65 vs
+  87.39 t/s, variance). Confidence 0.2 fixed preserved outputs but was slower on both
+  (medium 81.53, long 86.02 t/s). Confidence 0.5 fixed changed medium output (`836` vs
+  baseline `279`) and failed parity despite faster generation. Confidence 0.35 fixed kept.
+- **DFlash2 width4 rejected.** Width4 fixed/adaptive preserved outputs but was slower than
+  width8 fixed: medium fixed 79.38 vs 83.49 t/s, long fixed 82.39 vs 88.26 t/s; adaptive
+  width4 medium 80.35 and long 87.76 t/s also lost to width8 fixed.
+- **tile_prompt local_size256 rejected.** Added a temporary `tile_prompt256` variant
+  (local_size256, same per-row arithmetic, half the workgroups for even-row projections).
+  Verify width8 kernel-sum tile_prompt fell from ~16.3 ms to ~10.4 ms (+1.5 ms odd-row
+  tile_prompt128), but actual verify wall rose 44.67 vs 37.61 ms and generation regressed:
+  CLI medium 84.39 vs 85.80 t/s, long 86.97 vs 87.59 t/s. Reverted shader, build target,
+  workspace variant, and selection.
+- **Long-prompt parity and batch tradeoffs.** Synthetic ~3931-token prompt: speculative
+  batch512 matched Vulkan llama.cpp output exactly; batch768 was faster prefill (1189.6 vs
+  1116.3 t/s) and generation (87.64 vs 76.82 t/s) but its output differed from Vulkan/HIP
+  references; batch256 matched HIP but not Vulkan. Fixed width8 at batch512 was slower than
+  adaptive (72.63 vs 76.82 t/s) with identical output, so adaptive remains for >256 tokens.
+  Synthetic ~4231-token prompt: speculative batch512 output starts like Vulkan/HIP 4231 but
+  diverges later (`product AB` vs `product C = AB`); batch256/768 start with a different
+  heading (`# Matrix Multiplication\n\n## What It Is`) and differ from references. No batch
+  matched exact references at 4231 tokens; batch512 remains closest and fastest generation
+  (84.57 vs batch768 74.72 and batch256 79.01 t/s), with batch768 fastest prefill (1184.3
+  vs batch256 1142.4 and batch512 1111.1 t/s). Ordinary batch256 matched Vulkan/HIP 4231
+  references exactly, while ordinary batch512/768 differed; batch256 prefill 1162.3 t/s vs
+  batch768 1198.7 t/s (~3% slower), decode 48.17 vs 47.53 t/s (~1.3% faster), ready 11.6 vs
+  13.8 s. Changing ordinary tokens>=4096 to batch256 would improve long-prompt parity and
+  CLI total time but regress server ordinary prompt eval, so current ordinary batch768 was
+  retained.
+- **Qwen4 ordinary decode profile.** Weight-labeled 32-step decode profile: projection
+  `ssm_beta_alpha` 3.59 ms, `attn_qkv_gate` 3.58 ms, `output` 2.30 ms, `ffn_gate` 3.87 ms,
+  `ffn_down` 2.09 ms, `ssm_out` 1.33 ms, `attn_v/k/q` ~0.92 ms each, `hc_*_down_inject`
+  ~0.5 ms each, `mix_q8` 0.99 ms, `ffn_input` 0.45 ms, `delta_scalar` 0.44 ms, `norm_scalar`
+  0.24 ms. These are bandwidth-bound projections; no feasible kernel improvement beyond
+  earlier rejected options.
+- **Conclusion.** Qwen4 performance is out of feasible non-HIP options after the implemented
+  batch heuristic, ordinary head-lane fix, and fixed-width medium DFlash2 default. Very-long
+  prompt parity divergence across batch widths and Vulkan/HIP references is unresolved and
+  would require quantization or backend changes rather than an incremental kernel tweak.
