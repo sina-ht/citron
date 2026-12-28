@@ -1,6 +1,6 @@
 **Ports to other hardware, including macOS, are available; see the [wiki](https://github.com/kazuho/citron/wiki).**
 
-** This fork is a port for Strix Halo and Qwen 3.8 (Qwen 3.5 series); see the [porting document](qwen38.md). **
+** This fork is optimized for Strix Halo with Qwen 3.8 (Qwen 3.5 series) support; see the [Qwen 3.8 optimization document](qwen38.md) and [Qwen4 optimization document](qwen4.md). **
 
 # Citron
 
